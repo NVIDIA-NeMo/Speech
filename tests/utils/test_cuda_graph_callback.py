@@ -30,7 +30,10 @@ from omegaconf import OmegaConf
 from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 
+from nemo.core.classes.common import typecheck
 from nemo.core.classes.modelPT import ModelPT
+from nemo.core.classes.module import NeuralModule
+from nemo.core.neural_types import ChannelType, NeuralType
 from nemo.utils.callbacks import cuda_graph as cuda_graph_module
 from nemo.utils.callbacks.cuda_graph import (
     CUDAGraphCallback,
@@ -357,6 +360,7 @@ class TestCUDAGraphCallbackCompiledStep:
         [
             ({"capture_iteration": CAPTURE_ITERATION, "compile_step": "inductor"}, "compile_step must be None or"),
             ({"compile_step": "torch_compile"}, "needs a capture_iteration"),
+            ({"compile_step": "aot_autograd"}, "needs a capture_iteration"),
         ],
     )
     def test_unsupported_arguments_raise_at_construction(self, monkeypatch, kwargs, message):
@@ -365,11 +369,12 @@ class TestCUDAGraphCallbackCompiledStep:
             CUDAGraphCallback(**kwargs)
 
     @pytest.mark.unit
-    def test_torch_without_the_backward_autocast_setting_raises_at_construction(self, monkeypatch):
+    @pytest.mark.parametrize("compile_step", ["torch_compile", "aot_autograd"])
+    def test_torch_without_the_backward_autocast_setting_raises_at_construction(self, monkeypatch, compile_step):
         monkeypatch.setenv("TORCH_NCCL_ASYNC_ERROR_HANDLING", "1")
         monkeypatch.setattr(torch._functorch, "config", SimpleNamespace())
         with pytest.raises(RuntimeError, match="needs PyTorch 2.9 or newer"):
-            CUDAGraphCallback(CAPTURE_ITERATION, compile_step="torch_compile")
+            CUDAGraphCallback(CAPTURE_ITERATION, compile_step=compile_step)
         CUDAGraphCallback(CAPTURE_ITERATION)
 
     @pytest.mark.unit
@@ -381,10 +386,11 @@ class TestCUDAGraphCallbackCompiledStep:
             (_ManualOptimizationModel, NotImplementedError, "_ManualOptimizationModel optimizes manually"),
         ],
     )
-    def test_unsupported_module_raises_before_patching(self, monkeypatch, module, error, message):
+    @pytest.mark.parametrize("compile_step", ["torch_compile", "aot_autograd"])
+    def test_unsupported_module_raises_before_patching(self, monkeypatch, module, error, message, compile_step):
         monkeypatch.setenv("TORCH_NCCL_ASYNC_ERROR_HANDLING", "1")
         original = torch.autocast.__init__
-        callback = CUDAGraphCallback(CAPTURE_ITERATION, compile_step="torch_compile")
+        callback = CUDAGraphCallback(CAPTURE_ITERATION, compile_step=compile_step)
         with pytest.raises(error, match=message):
             callback.setup(trainer=None, pl_module=module(), stage="fit")
         assert torch.autocast.__init__ is original
@@ -406,13 +412,19 @@ class TestCUDAGraphCallbackCompiledStep:
             torch._dynamo.reset()
 
     @pytest.mark.unit
-    def test_training_loss_outside_the_training_step_is_not_compiled(self):
+    @pytest.mark.parametrize("compile_step", ["torch_compile", "aot_autograd"])
+    def test_training_loss_outside_the_training_step_is_not_compiled(self, compile_step):
         """A validation step may share ``training_loss``; its batches change shape."""
         model = _BranchingModel()
-        state = CUDAGraphState()
+        state = CUDAGraphState(compile_step=compile_step)
         batch = (torch.randn(5, 7), torch.randn(5, 3))
         torch.testing.assert_close(get_compiled_training_loss(state, model)(batch), model.training_loss(batch))
         assert state.compiled_calls == 0
+
+    @pytest.mark.unit
+    def test_get_compiled_training_loss_rejects_unknown_mode(self):
+        with pytest.raises(ValueError, match="compile_step must be None or"):
+            get_compiled_training_loss(CUDAGraphState(compile_step="unknown"), _LossModel())
 
     @pytest.mark.run_only_on('GPU')
     def test_step_that_recompiles_in_every_iteration_raises(self):
@@ -431,10 +443,11 @@ class TestCUDAGraphCallbackCompiledStep:
             torch._dynamo.reset()
 
     @pytest.mark.run_only_on('GPU')
-    def test_training_loss_is_compiled_inside_the_training_step_only(self):
+    @pytest.mark.parametrize("compile_step", ["torch_compile", "aot_autograd"])
+    def test_training_loss_is_compiled_inside_the_training_step_only(self, compile_step):
         """Through the training-step wrapper, without a fit: a fit that raises leaves the callback's patches."""
         model = _FailingStepsModel().cuda()
-        state = CUDAGraphState(capture_iteration=CAPTURE_ITERATION, compile_step="torch_compile")
+        state = CUDAGraphState(capture_iteration=CAPTURE_ITERATION, compile_step=compile_step)
         model.__orig_training_step__ = model.training_step
         model.training_step = MethodType(get_training_step(state), model)
         model.training_loss = get_compiled_training_loss(state, model)
@@ -452,7 +465,8 @@ class TestCUDAGraphCallbackCompiledStep:
                 model.training_step(batch, 2)
             model.training_loss(other_shape)
             assert state.compiled_calls == 2
-            assert torch._dynamo.utils.counters["stats"]["unique_graphs"] == 1
+            expected_graphs = 1 if compile_step == "torch_compile" else 0
+            assert torch._dynamo.utils.counters["stats"]["unique_graphs"] == expected_graphs
         finally:
             torch._dynamo.reset()
 
@@ -492,8 +506,9 @@ class TestCUDAGraphCallbackCompiledStep:
         torch.testing.assert_close(compiled_gradients, gradients)
 
     @pytest.mark.run_only_on('GPU')
+    @pytest.mark.parametrize("compile_step", ["torch_compile", "aot_autograd"])
     @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-    def test_compiled_backward_runs_outside_of_autocast_as_the_eager_backward(self, dtype):
+    def test_compiled_backward_runs_outside_of_autocast_as_the_eager_backward(self, compile_step, dtype):
         """Under mixed precision the backward of a float32 operation stays in float32."""
         torch.manual_seed(0)
         model = _Float32OperationModel().cuda()
@@ -503,7 +518,8 @@ class TestCUDAGraphCallbackCompiledStep:
         gradients = torch.autograd.grad(loss, list(model.parameters()))
         torch._dynamo.reset()
         try:
-            compiled = get_compiled_training_loss(CUDAGraphState(in_training_step=True), model)
+            state = CUDAGraphState(in_training_step=True, compile_step=compile_step)
+            compiled = get_compiled_training_loss(state, model)
             with torch.autocast("cuda", dtype=dtype):
                 compiled_loss, _ = compiled(batch)
             compiled_gradients = torch.autograd.grad(compiled_loss, list(model.parameters()))
@@ -513,13 +529,14 @@ class TestCUDAGraphCallbackCompiledStep:
             assert (compiled_gradient - gradient).norm() <= 1e-5 * gradient.norm()
 
     @pytest.mark.run_only_on('GPU')
-    def test_captured_compiled_step_trains_as_the_eager_step(self):
+    @pytest.mark.parametrize("compile_step", ["torch_compile", "aot_autograd"])
+    def test_captured_compiled_step_trains_as_the_eager_step(self, compile_step):
         torch.manual_seed(0)
         eager = _LossModel()
         compiled = _LossModel()
         compiled.load_state_dict(eager.state_dict())
         _fit(eager, None)
-        _fit(compiled, "torch_compile")
+        _fit(compiled, compile_step)
         assert len(compiled.losses) == STEPS
         torch.testing.assert_close(torch.tensor(compiled.losses), torch.tensor(eager.losses), rtol=1e-4, atol=1e-6)
         for parameter, reference in zip(compiled.parameters(), eager.parameters()):
@@ -527,21 +544,169 @@ class TestCUDAGraphCallbackCompiledStep:
         assert compiled.training_loss.__func__ is _LossModel.training_loss
 
     @pytest.mark.run_only_on('GPU')
-    def test_captured_compiled_step_trains_as_the_eager_step_under_mixed_precision(self):
+    @pytest.mark.parametrize("compile_step", ["torch_compile", "aot_autograd"])
+    def test_captured_compiled_step_trains_as_the_eager_step_under_mixed_precision(self, compile_step):
         """Lightning runs the backward outside of its autocast scope; so does the compiled step."""
         torch.manual_seed(0)
         eager = _Float32OperationModel()
         compiled = _Float32OperationModel()
         compiled.load_state_dict(eager.state_dict())
         _fit(eager, None, precision="bf16-mixed")
-        _fit(compiled, "torch_compile", precision="bf16-mixed")
+        _fit(compiled, compile_step, precision="bf16-mixed")
         for parameter, reference in zip(compiled.parameters(), eager.parameters()):
             assert (parameter - reference).norm() <= 1e-5 * reference.norm()
 
     @pytest.mark.run_only_on('GPU')
-    def test_replays_of_the_captured_compiled_step_draw_new_dropout_masks(self):
+    @pytest.mark.parametrize("compile_step", ["torch_compile", "aot_autograd"])
+    def test_replays_of_the_captured_compiled_step_draw_new_dropout_masks(self, compile_step):
         torch.manual_seed(0)
         model = _LossModel(dropout=0.5, lr=0.0)
-        _fit(model, "torch_compile", same_batches=True)
+        _fit(model, compile_step, same_batches=True)
         replayed = model.losses[CAPTURE_ITERATION + 1 :]
         assert len(set(replayed)) == len(replayed)
+
+    @pytest.mark.run_only_on('GPU')
+    def test_aot_autograd_bypasses_dynamo_matches_eager_and_fires_grad_hooks(self):
+        torch.manual_seed(0)
+        model = _LossModel().cuda()
+        batch = (torch.randn(4, 7, device="cuda"), torch.randn(4, 3, device="cuda"))
+        loss, logs = model.training_loss(batch)
+        gradients = torch.autograd.grad(loss, list(model.parameters()))
+        hook_hits: list[int] = []
+        handles = [
+            p.register_post_accumulate_grad_hook(lambda _p, idx=i: hook_hits.append(idx))
+            for i, p in enumerate(model.parameters())
+        ]
+        torch._dynamo.reset()
+        torch._dynamo.utils.counters.clear()
+        try:
+            state = CUDAGraphState(in_training_step=True, compile_step="aot_autograd")
+            compiled = get_compiled_training_loss(state, model)
+            compiled(batch)
+            compiled_loss, compiled_logs = compiled(batch=batch)
+            compiled_loss.backward()
+            assert torch._dynamo.utils.counters["stats"]["unique_graphs"] == 0
+        finally:
+            for h in handles:
+                h.remove()
+            torch._dynamo.reset()
+        torch.testing.assert_close(compiled_loss, loss)
+        torch.testing.assert_close(compiled_logs, logs)
+        for param, ref_grad in zip(model.parameters(), gradients):
+            torch.testing.assert_close(param.grad, ref_grad)
+        assert len(hook_hits) == len(list(model.parameters()))
+
+    @pytest.mark.run_only_on('GPU')
+    def test_aot_autograd_validates_static_contract_and_recovers_after_first_call_error(self):
+        class _KwargsModel(_LossModel):
+            def training_loss(self, batch, meta=None, flag=True):
+                if meta is not None and meta.get("fail"):
+                    raise RuntimeError("boom")
+                loss, logs = super().training_loss(batch)
+                return (loss * 2 if flag else loss), logs
+
+        model = _KwargsModel().cuda()
+        state = CUDAGraphState(in_training_step=True, compile_step="aot_autograd")
+        compiled = get_compiled_training_loss(state, model)
+        x = torch.randn(4, 7, device="cuda")
+        y = torch.randn(4, 3, device="cuda")
+        with pytest.raises(RuntimeError, match="boom"):
+            compiled((x, y), meta={"fail": True, "nan": float("nan")})
+        meta = {"fail": False, "nan": float("nan"), "tags": [1, 2]}
+        loss1, _ = compiled((x, y), meta=meta, flag=True)
+        loss2, _ = compiled((x, y), meta={"fail": False, "nan": float("nan"), "tags": [1, 2]}, flag=True)
+        torch.testing.assert_close(loss1, loss2)
+        with pytest.raises(ValueError, match="shapes, strides, dtypes, and devices"):
+            compiled((torch.randn(5, 7, device="cuda"), torch.randn(5, 3, device="cuda")), meta=meta)
+        with pytest.raises(ValueError, match="shapes, strides, dtypes, and devices"):
+            compiled((torch.randn(7, 4, device="cuda").T, y), meta=meta)
+        with pytest.raises(ValueError, match="shapes, strides, dtypes, and devices"):
+            compiled((x.to(torch.bfloat16), y), meta=meta)
+        with pytest.raises(ValueError, match="static non-tensor inputs"):
+            compiled((x, y), meta=meta, flag=1)
+        with pytest.raises(ValueError, match="static input structure"):
+            compiled([x, y], meta=meta)
+        with pytest.raises(ValueError, match="training, grad, and autocast state"):
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                compiled((x, y), meta=meta)
+        with pytest.raises(ValueError, match="training, grad, and autocast state"):
+            with torch.no_grad():
+                compiled((x, y), meta=meta)
+        model.eval()
+        try:
+            with pytest.raises(ValueError, match="training, grad, and autocast state"):
+                compiled((x, y), meta=meta)
+        finally:
+            model.train()
+        first_param = next(model.parameters())
+        first_param.requires_grad_(False)
+        try:
+            with pytest.raises(ValueError, match="module parameters and buffers"):
+                compiled((x, y), meta=meta)
+        finally:
+            first_param.requires_grad_(True)
+        model.register_buffer("extra", torch.ones(1, device="cuda"))
+        with pytest.raises(ValueError, match="module parameters and buffers"):
+            compiled((x, y), meta=meta)
+
+    @pytest.mark.run_only_on('GPU')
+    def test_aot_autograd_handles_buffers_tied_weights_plain_tables_and_typecheck(self):
+        """BatchNorm buffers, None buffers, tied weights, plain tensor tables, and @typecheck work end to end."""
+
+        class _TypecheckedBlock(NeuralModule):
+            def __init__(self):
+                super().__init__()
+                self.lin1 = nn.Linear(7, 7)
+                self.bn = nn.BatchNorm1d(7)
+                self.lin2 = nn.Linear(7, 7)
+                self.lin2.weight = self.lin1.weight
+                self.out = nn.Linear(7, 3)
+                self.frozen = nn.Parameter(torch.ones(7), requires_grad=False)
+                self.register_buffer("optional_buf", None)
+                self.table = torch.linspace(0.5, 1.5, 7)
+
+            def _apply(self, fn, recurse=True):
+                module = super()._apply(fn, recurse)
+                self.table = fn(self.table)
+                return module
+
+            @property
+            def input_types(self):
+                return {
+                    "x": NeuralType(("B", "D"), ChannelType()),
+                    "scale": NeuralType(("B", "D"), ChannelType(), optional=True),
+                }
+
+            @property
+            def output_types(self):
+                return {"y": NeuralType(("B", "D"), ChannelType())}
+
+            @typecheck()
+            def forward(self, x, scale=None):
+                h = self.bn(self.lin1(x))
+                h = self.lin2(torch.relu(h)) * self.table * self.frozen
+                y = self.out(h)
+                return y if scale is None else y * scale
+
+        class _RichModel(_LossModel):
+            def __init__(self):
+                super().__init__()
+                self.net = _TypecheckedBlock()
+
+            def training_loss(self, batch):
+                features, targets = batch
+                outputs = self.net(x=features)
+                return F.mse_loss(outputs, targets), {"output_norm": outputs.norm()}
+
+        torch.manual_seed(0)
+        eager = _RichModel()
+        compiled = _RichModel()
+        compiled.load_state_dict(eager.state_dict())
+        _fit(eager, None)
+        _fit(compiled, "aot_autograd")
+        torch.testing.assert_close(torch.tensor(compiled.losses), torch.tensor(eager.losses), rtol=1e-4, atol=1e-5)
+        for parameter, reference in zip(compiled.parameters(), eager.parameters()):
+            torch.testing.assert_close(parameter, reference, rtol=1e-4, atol=1e-5)
+        torch.testing.assert_close(compiled.net.bn.running_mean, eager.net.bn.running_mean, rtol=1e-4, atol=1e-5)
+        torch.testing.assert_close(compiled.net.bn.running_var, eager.net.bn.running_var, rtol=1e-4, atol=1e-5)
+        assert int(compiled.net.bn.num_batches_tracked) == int(eager.net.bn.num_batches_tracked) == STEPS

@@ -207,7 +207,8 @@ Compiled training step
 ~~~~~~~~~~~~~~~~~~~~~~
 
 ``CUDAGraphCallback`` captures a whole training iteration (forward, backward and optimizer step) as one CUDA graph.
-With ``compile_step="torch_compile"`` it also runs the forward and backward through ``torch.compile`` as one graph.
+With ``compile_step="torch_compile"`` it compiles the forward and backward through ``torch.compile`` as one graph.
+With ``compile_step="aot_autograd"`` it traces ``training_loss`` directly with AOTAutograd and Torch Inductor without TorchDynamo, avoiding Dynamo guards and recompiles for static shapes.
 Every batch must have the same shapes, and the model provides the tensor part of its step as ``training_loss``:
 
 .. code-block:: python
@@ -232,8 +233,13 @@ Limitations:
 - The option needs PyTorch 2.9 or newer and a model with automatic optimization.
 - Anything in ``training_loss`` that ``torch.compile`` cannot put into one graph raises,
   for example ``torch.nn.functional.ctc_loss``.
-- A call of a NeMo module with ``@typecheck`` has to pass every argument of its ``forward``,
+- Under ``compile_step="torch_compile"``, a call of a NeMo module with ``@typecheck`` has to pass every argument of its ``forward``,
   also the optional ones: ``torch.compile`` fails when ``forward`` reads a default that the call left out.
+  ``compile_step="aot_autograd"`` traces past ``@typecheck`` in Python and does not have this restriction.
+- Under ``compile_step="aot_autograd"``, there are no TorchDynamo guards:
+  Python control flow and plain model attributes are baked from the first traced step,
+  plain non-buffer tensor tables (such as rotary caches) must already live on the target device and cover the step length,
+  and a later call whose tensor shapes, strides, dtypes, devices, non-tensor inputs, execution context, or module state change raises ``ValueError``.
 - Calls of ``training_loss`` from outside ``training_step``, such as from ``validation_step``, run uncompiled.
 
 ``Trainer.fit(torch.compile(model))`` is the alternative for a step with changing shapes:

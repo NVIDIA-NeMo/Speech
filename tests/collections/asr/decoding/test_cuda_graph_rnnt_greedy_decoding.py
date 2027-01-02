@@ -711,3 +711,70 @@ def _full_graph_decode_fn(decoder_kind: str, test_data_dir: str) -> Callable[[],
         return [hyps.transcript.clone(), hyps.current_lengths.clone()]
 
     return decode_transducer
+
+
+@pytest.mark.parametrize("mode", ["full_graph", "no_while_loops", "no_graphs"])
+@pytest.mark.parametrize("options", [{"preserve_alignments": True}, {"preserve_step_confidence": True}])
+@pytest.mark.unit
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA decoder can run only on CUDA")
+def test_tdt_label_looping_recorded_durations_match_eager(mode: str, options: dict) -> None:
+    """With recorded blank steps, every step is stored with its own duration, as in the loop without graphs."""
+    from nemo.collections.asr.modules import RNNTDecoder, RNNTJoint
+    from nemo.collections.asr.parts.submodules.transducer_decoding.tdt_label_looping import (
+        GreedyBatchedTDTLabelLoopingComputer,
+    )
+
+    if mode == "full_graph":
+        skip_cuda_python_test_if_cuda_graphs_conditional_nodes_not_supported()
+    vocab_size, hidden_size, durations = 2, 4, [1, 3]
+    decoder = RNNTDecoder(prednet={"pred_hidden": hidden_size, "pred_rnn_layers": 1}, vocab_size=vocab_size)
+    joint = RNNTJoint(
+        jointnet={
+            "encoder_hidden": hidden_size,
+            "pred_hidden": hidden_size,
+            "joint_hidden": hidden_size,
+            "activation": "relu",
+        },
+        num_classes=vocab_size,
+        num_extra_outputs=len(durations),
+    )
+    # The first encoder feature selects the blank instead of token 0, the second one duration 3 instead of 1,
+    # so that a token often follows a blank of another duration.
+    with torch.no_grad():
+        for parameter in joint.parameters():
+            parameter.zero_()
+        joint.enc.weight[0, 0] = 1
+        joint.enc.weight[1, 1] = 1
+        output = joint.joint_net[-1]
+        output.bias[0] = 10
+        output.weight[vocab_size, 0] = 20
+        output.bias[vocab_size + 1] = 10
+        output.weight[vocab_size + 2, 1] = 20
+    decoder, joint = decoder.cuda().eval(), joint.cuda().eval()
+    torch.manual_seed(0)
+    encoder_output = torch.randint(0, 2, (4, 16, hidden_size), device="cuda").float()
+    lengths = torch.tensor([16, 5, 11, 8], device="cuda")
+
+    common = dict(
+        decoder=decoder,
+        joint=joint,
+        blank_index=vocab_size,
+        durations=durations,
+        max_symbols_per_step=10,
+        include_duration=True,
+        **options,
+    )
+    eager = GreedyBatchedTDTLabelLoopingComputer(allow_cuda_graphs=False, **common)
+    computer = GreedyBatchedTDTLabelLoopingComputer(allow_cuda_graphs=True, **common)
+    computer.force_cuda_graphs_mode(mode=mode)
+    with torch.inference_mode():
+        expected, _ = eager(encoder_output, lengths)
+        hyps, _ = computer(encoder_output, lengths)
+
+    assert expected.with_blank_steps
+    assert hyps.current_lengths.tolist() == expected.current_lengths.tolist()
+    for b, length in enumerate(expected.current_lengths.tolist()):
+        for name in ["transcript", "timestamps", "token_durations"]:
+            assert getattr(hyps, name)[b, :length].tolist() == getattr(expected, name)[b, :length].tolist(), name
+    assert set(expected.token_durations[0, : expected.current_lengths[0]].tolist()) == {1, 3}

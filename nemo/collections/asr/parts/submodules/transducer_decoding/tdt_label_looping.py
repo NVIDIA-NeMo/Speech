@@ -1336,6 +1336,9 @@ class GreedyBatchedTDTLabelLoopingComputer(GreedyBatchedLabelLoopingComputerBase
         torch.where(self.state.advance_mask, more_labels, self.state.labels, out=self.state.labels)
         # same as: scores[advance_mask] = more_scores[advance_mask], but non-blocking
         torch.where(self.state.advance_mask, more_scores, self.state.scores, out=self.state.scores)
+        # same as: durations[advance_mask] = more_durations[advance_mask], but non-blocking;
+        # the durations are updated before the step is recorded: each step is stored with its own duration
+        torch.where(self.state.advance_mask, more_durations, self.state.durations, out=self.state.durations)
 
         if self.record_all_steps:
             self.state.batched_hyps.add_results_masked_(
@@ -1358,16 +1361,14 @@ class GreedyBatchedTDTLabelLoopingComputer(GreedyBatchedLabelLoopingComputerBase
         # blank_mask = self.labels == self._blank_index
         torch.eq(self.state.labels, self._blank_index, out=self.state.blank_mask)
         # for blank labels force duration >= 1
-        more_durations.masked_fill_(torch.logical_and(more_durations == 0, self.state.blank_mask), 1)
-        # self.time_indices += self.blank_mask
+        self.state.durations.masked_fill_(torch.logical_and(self.state.durations == 0, self.state.blank_mask), 1)
+        # same as: time_indices[advance_mask] += durations[advance_mask], but non-blocking
         torch.where(
             self.state.advance_mask,
-            self.state.time_indices + more_durations,
+            self.state.time_indices + self.state.durations,
             self.state.time_indices,
             out=self.state.time_indices,
         )
-
-        torch.where(self.state.advance_mask, more_durations, self.state.durations, out=self.state.durations)
 
         torch.minimum(self.state.time_indices, self.state.last_timestamps, out=self.state.safe_time_indices)
         torch.less(self.state.time_indices, self.state.encoder_output_length, out=self.state.active_mask)

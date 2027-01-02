@@ -7,7 +7,6 @@ from pathlib import Path
 import pytest
 import torch
 
-from nemo.collections.common.tokenizers.sentencepiece_tokenizer import SentencePieceTokenizer
 from nemo.collections.speechlm2.parts.ctc_timestamp_utils import (
     CTC_TIMESTAMP_ARTIFACT_FORMAT,
     TransformerCTCDecoder,
@@ -20,9 +19,10 @@ from nemo.collections.speechlm2.parts.ctc_timestamp_utils import (
 @pytest.mark.unit
 @pytest.mark.parametrize("upsampling_factor", [1, 2])
 @pytest.mark.parametrize("use_transformer", [False, True])
-def test_lightweight_artifact_round_trip_contains_decoder_and_tokenizer(tmp_path, upsampling_factor, use_transformer):
-    tokenizer_path = Path(__file__).resolve().parents[2] / ".data/asr/tokenizers/an4_spe_128/tokenizer.model"
-    tokenizer = SentencePieceTokenizer(str(tokenizer_path))
+def test_lightweight_artifact_round_trip_contains_decoder_and_tokenizer(
+    tmp_path, upsampling_factor, use_transformer, an4_tokenizer
+):
+    tokenizer = an4_tokenizer
     vocabulary = tokenizer.ids_to_tokens(list(range(tokenizer.vocab_size)))
     config = {
         "feat_in": 32,
@@ -64,10 +64,9 @@ def test_lightweight_artifact_round_trip_contains_decoder_and_tokenizer(tmp_path
 
 
 @pytest.mark.unit
-def test_safetensors_artifact_round_trip_contains_only_decoder_and_tokenizer(tmp_path):
+def test_safetensors_artifact_round_trip_contains_only_decoder_and_tokenizer(tmp_path, an4_tokenizer):
     safetensors = pytest.importorskip("safetensors")
-    tokenizer_path = Path(__file__).resolve().parents[2] / ".data/asr/tokenizers/an4_spe_128/tokenizer.model"
-    tokenizer = SentencePieceTokenizer(str(tokenizer_path))
+    tokenizer = an4_tokenizer
     config = {
         "feat_in": 8,
         "num_classes": tokenizer.vocab_size,
@@ -92,10 +91,9 @@ def test_safetensors_artifact_round_trip_contains_only_decoder_and_tokenizer(tmp
 
 
 @pytest.mark.unit
-def test_safetensors_artifact_behind_a_hugging_face_cache_symlink_loads(tmp_path):
+def test_safetensors_artifact_behind_a_hugging_face_cache_symlink_loads(tmp_path, an4_tokenizer):
     pytest.importorskip("safetensors")
-    tokenizer_path = Path(__file__).resolve().parents[2] / ".data/asr/tokenizers/an4_spe_128/tokenizer.model"
-    tokenizer = SentencePieceTokenizer(str(tokenizer_path))
+    tokenizer = an4_tokenizer
     config = {
         "feat_in": 8,
         "num_classes": tokenizer.vocab_size,
@@ -119,12 +117,11 @@ def test_safetensors_artifact_behind_a_hugging_face_cache_symlink_loads(tmp_path
 
 
 @pytest.mark.unit
-def test_load_combined_checkpoint_ignores_salm_tensors_and_restores_ctc_head(tmp_path):
+def test_load_combined_checkpoint_ignores_salm_tensors_and_restores_ctc_head(tmp_path, an4_tokenizer):
     safetensors = pytest.importorskip("safetensors")
     safetensors_torch = pytest.importorskip("safetensors.torch")
     base_weight = torch.arange(8, dtype=torch.float32)
-    tokenizer_path = Path(__file__).resolve().parents[2] / ".data/asr/tokenizers/an4_spe_128/tokenizer.model"
-    tokenizer = SentencePieceTokenizer(str(tokenizer_path))
+    tokenizer = an4_tokenizer
     config = {
         "feat_in": 8,
         "num_classes": tokenizer.vocab_size,
@@ -184,14 +181,13 @@ def test_loader_rejects_decoder_only_legacy_payload(tmp_path):
 
 
 @pytest.mark.unit
-def test_export_temporarily_registers_legacy_decoder_target(tmp_path, monkeypatch):
+def test_export_temporarily_registers_legacy_decoder_target(tmp_path, monkeypatch, an4_tokenizer):
     import nemo.collections.asr.modules as asr_modules
     from nemo.collections.asr.models.ctc_bpe_models import EncDecCTCModelBPE
 
     source = tmp_path / "adapter.nemo"
     source.touch()
-    tokenizer_path = Path(__file__).resolve().parents[2] / ".data/asr/tokenizers/an4_spe_128/tokenizer.model"
-    tokenizer = SentencePieceTokenizer(str(tokenizer_path))
+    tokenizer = an4_tokenizer
     config = {
         "feat_in": 8,
         "num_classes": tokenizer.vocab_size,

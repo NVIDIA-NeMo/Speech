@@ -17,13 +17,6 @@ from omegaconf import OmegaConf
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize('module', ['nemo.core', 'nemo.utils.exp_manager'])
-def test_dependency_imports(module):
-    result = subprocess.run([sys.executable, '-c', f'import {module}'], capture_output=True, text=True, timeout=60)
-    assert result.returncode == 0, result.stderr
-
-
-@pytest.mark.unit
 @pytest.mark.parametrize('namespace', ['lightning.pytorch', 'pytorch_lightning'])
 @pytest.mark.parametrize('schema', ['untyped', 'ctc', 'ctc_bpe', 'rnnt', 'rnnt_bpe'])
 def test_checkpoint_configuration_loads_with_weights_only(tmp_path, namespace, schema):
@@ -215,7 +208,13 @@ def test_unregistered_structured_metadata_is_rejected(tmp_path):
 
 @pytest.mark.unit
 def test_configuration_registration_keeps_asr_imports_lazy():
-    script = "import sys; import nemo.utils; assert not any(n.startswith('nemo.collections.asr') for n in sys.modules)"
+    # Cover exp_manager as the first submodule imported after utils. The callback test imports nemo.core first.
+    script = """
+import sys
+import nemo.utils
+assert not any(n.startswith('nemo.collections.asr') for n in sys.modules)
+import nemo.utils.exp_manager
+"""
     result = subprocess.run([sys.executable, '-c', script], capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stderr
 

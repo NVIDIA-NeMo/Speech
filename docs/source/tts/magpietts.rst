@@ -197,6 +197,17 @@ Additional documentation on advanced features can be found in the repository:
 
 - `Frame Stacking Guide <https://github.com/NVIDIA-NeMo/Speech/blob/main/examples/tts/README_frame_stacking.md>`__: Detailed explanation of the two-stage decoding architecture
 
+Pretrained tokenizer and backend configuration
+----------------------------------------------
+
+Magpie-TTS and EasyMagpie-TTS default to ``trust_remote_code=False`` for Hugging
+Face tokenizers and backend loading. To allow vetted custom implementations, set
+``NEMO_TRUST_REMOTE_CODE=true`` in the launching environment. This runtime opt-in
+also applies in dataloader workers. A ``trust_remote_code`` value saved in a model
+config cannot enable it. Only ``true``, ``1``, ``yes``, ``y`` or ``t`` enable the
+opt-in; an unset or empty value, or ``false``, ``0``, ``no``, ``n``, ``f`` or ``none``,
+keeps it disabled; any other value raises an error.
+
 References
 ##########
 
@@ -207,3 +218,11 @@ References
 .. [3] `ALIGN2SPEAK: IMPROVING TTS FOR LOW RESOURCE LANGUAGES VIA ASR-GUIDED ONLINE PREFERENCE OPTIMIZATION <https://arxiv.org/pdf/2509.21718?>`__
 
 .. [4] `FRAME-STACKED LOCAL TRANSFORMERS FOR EFFICIENT MULTI-CODEBOOK SPEECH GENERATION <https://arxiv.org/pdf/2509.19592>`__
+
+English evaluation cache
+------------------------
+
+English evaluation stores compiled text-normalization grammars in the NeMo cache
+directory. Set ``NEMO_CACHE_DIR`` to a writable directory to control its location.
+Repeated evaluations reuse the grammars for the installed text-processing version.
+If the cache is unavailable, evaluation compiles the grammars without caching.

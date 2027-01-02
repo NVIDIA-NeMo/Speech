@@ -18,7 +18,6 @@ Simplified Lhotse dataset that returns language ID indices instead of full promp
 The model creates the prompt tensor using the actual encoded length.
 """
 
-import random
 from typing import Dict, Optional, Tuple
 
 import torch
@@ -28,13 +27,16 @@ from lhotse.dataset.collation import collate_vectors
 
 from nemo.collections.asr.parts.utils.prompt_language_utils import AUTO_PROMPT_LANGUAGE, resolve_prompt_index
 from nemo.collections.common.data.lhotse.audio_loading import LhotseAudioLoadingDatasetMixin
+from nemo.collections.common.data.lhotse.stateful_rng import StatefulRandomMixin
 from nemo.collections.common.tokenizers.aggregate_tokenizer import TokenizerWrapper
 from nemo.collections.common.tokenizers.tokenizer_spec import TokenizerSpec
 from nemo.core.neural_types import AudioSignal, LabelsType, LengthsType, NeuralType
 from nemo.utils import logging
 
 
-class LhotseSpeechToTextBpeDatasetWithPromptIndex(LhotseAudioLoadingDatasetMixin, torch.utils.data.Dataset):
+class LhotseSpeechToTextBpeDatasetWithPromptIndex(
+    StatefulRandomMixin, LhotseAudioLoadingDatasetMixin, torch.utils.data.Dataset
+):
     """
     Simplified dataset class for speech-to-text with prompt support.
 
@@ -48,6 +50,12 @@ class LhotseSpeechToTextBpeDatasetWithPromptIndex(LhotseAudioLoadingDatasetMixin
         transcripts: Token IDs [B, T]
         transcript_length: Token lengths [B]
         language_prompt_indices: Language ID indices [B] (NOT full tensors)
+        cuts: The batch's cuts, only with ``return_cuts: true`` (for prediction writers)
+
+    A cut without a transcript raises unless ``require_text: false``, which inference sets to read it as empty.
+
+    In "unified" prompt mode the auto prompt is drawn at random.
+    Random draws are restored on resume with ``use_stateful_dataloader=True`` (see the dataloading docs).
     """
 
     @property
@@ -92,6 +100,8 @@ class LhotseSpeechToTextBpeDatasetWithPromptIndex(LhotseAudioLoadingDatasetMixin
         # without a language is an error there.
         self.target_lang = cfg.get('target_lang', None)
         self.default_lang = cfg.get('default_lang', None)
+        self.return_cuts = cfg.get('return_cuts', False)
+        self.require_text = cfg.get('require_text', True)
 
         logging.info(
             f"LhotseSpeechToTextBpeDatasetWithPromptIndex: "
@@ -136,18 +146,18 @@ class LhotseSpeechToTextBpeDatasetWithPromptIndex(LhotseAudioLoadingDatasetMixin
         elif mode == 'auto':
             return self.auto_index
         elif mode == 'unified':
-            if random.random() < self.unified_auto_ratio:
+            if self.rng.random() < self.unified_auto_ratio:
                 return self.auto_index
             return self._get_language_index(cut)
         else:
             logging.warning(f"Unknown prompt_mode '{mode}', falling back to unified")
-            if random.random() < self.unified_auto_ratio:
+            if self.rng.random() < self.unified_auto_ratio:
                 return self.auto_index
             return self._get_language_index(cut)
 
     def __getitem__(self, cuts) -> Tuple[torch.Tensor, ...]:
         audio, audio_lens, cuts = self.load_audio_with_cuts(cuts)
-        tokens = [torch.as_tensor(self.tokenizer(c.supervisions[0].text, c.supervisions[0].language)) for c in cuts]
+        tokens = [torch.as_tensor(self.tokenizer(self._get_text(c), c.supervisions[0].language)) for c in cuts]
 
         # Get prompt indices (just the language ID per sample, NOT full tensors)
         language_prompt_indices = torch.tensor([self._get_prompt_index_for_cut(c) for c in cuts], dtype=torch.long)
@@ -156,10 +166,19 @@ class LhotseSpeechToTextBpeDatasetWithPromptIndex(LhotseAudioLoadingDatasetMixin
         token_lens = torch.tensor([t.size(0) for t in tokens], dtype=torch.long)
         tokens = collate_vectors(tokens, padding_value=0)
 
-        return (
+        batch = (
             audio,  # Audio signal [B, T]
             audio_lens,  # Audio lengths [B]
             tokens,  # Text tokens [B, T]
             token_lens,  # Token lengths [B]
             language_prompt_indices,  # Language ID indices [B] - model creates full tensor
         )
+        return (*batch, cuts) if self.return_cuts else batch
+
+    def _get_text(self, cut) -> str:
+        text = cut.supervisions[0].text
+        if text is None:
+            if self.require_text:
+                raise ValueError(f"Cut '{cut.id}' has no transcript.")
+            return ''
+        return text

@@ -549,13 +549,14 @@ def main(cfg: TranscriptionConfig) -> TranscriptionConfig:
                         )
                     encoder_output_aggregated.append_(data=encoder_output, lengths=encoder_output_len_to_decode)
                 else:
+                    biasing_kwargs = {"multi_biasing_ids": multi_biasing_ids} if multi_biasing_ids is not None else {}
                     if not is_beam_search:
                         # decode only chunk frames
                         chunk_batched_hyps, state = decoding_computer(
                             x=encoder_output,
                             out_len=encoder_output_len_to_decode,
                             prev_batched_state=state,
-                            multi_biasing_ids=multi_biasing_ids,
+                            **biasing_kwargs,
                         )
 
                         # merge hyps with previous hyps
@@ -568,7 +569,7 @@ def main(cfg: TranscriptionConfig) -> TranscriptionConfig:
                             x=encoder_output,
                             out_len=encoder_output_len_to_decode,
                             prev_batched_state=state,
-                            multi_biasing_ids=multi_biasing_ids,
+                            **biasing_kwargs,
                         )
                         # flatten_ to flatten the prefix tree and link beams to prior chunks in merge_ using root_ptrs.
                         chunk_root_ptrs = chunk_batched_hyps.flatten_()
@@ -589,12 +590,13 @@ def main(cfg: TranscriptionConfig) -> TranscriptionConfig:
             if use_simulated_decoding:
                 # decode aggregated streaming encoder output
                 if decoding_computer is not None:
+                    biasing_kwargs = {"multi_biasing_ids": multi_biasing_ids} if multi_biasing_ids is not None else {}
                     if not is_beam_search:
                         current_batched_hyps, _ = decoding_computer(
                             x=encoder_output_aggregated.data,
                             out_len=encoder_output_aggregated.lengths,
                             prev_batched_state=state,
-                            multi_biasing_ids=multi_biasing_ids,
+                            **biasing_kwargs,
                         )
                         all_hyps.extend(batched_hyps_to_hypotheses(current_batched_hyps, batch_size=batch_size))
                     else:
@@ -602,7 +604,7 @@ def main(cfg: TranscriptionConfig) -> TranscriptionConfig:
                             x=encoder_output_aggregated.data,
                             out_len=encoder_output_aggregated.lengths,
                             prev_batched_state=state,
-                            multi_biasing_ids=multi_biasing_ids,
+                            **biasing_kwargs,
                         )
                         all_hyps.extend(current_batched_hyps.to_hyps_list(score_norm=True))
                 else:

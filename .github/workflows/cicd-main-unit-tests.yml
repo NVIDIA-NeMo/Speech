@@ -38,6 +38,14 @@ on:
         required: true
         type: string
         description: "Full image URL with tag for the NeMo container"
+      run_production_kernel_tests:
+        required: false
+        default: 'true'
+        type: string
+        description: "Set to 'false' to skip @pytest.mark.production_kernel tests on pull requests without Triton changes"
+
+permissions:
+  contents: read
 
 jobs:
   collections-common-tests:
@@ -53,12 +61,15 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
       - name: Checkout NeMo
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           path: ${{ github.run_id }}
+          persist-credentials: false
       - name: main
-        uses: ./.github/actions/test-template
+        uses: $/.github/actions/test-template
         with:
           runner: ${{ runner.name }}
           script: ${{ matrix.script }}
@@ -82,12 +93,15 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
       - name: Checkout NeMo
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           path: ${{ github.run_id }}
+          persist-credentials: false
       - name: main
-        uses: ./.github/actions/test-template
+        uses: $/.github/actions/test-template
         with:
           runner: ${{ runner.name }}
           script: ${{ matrix.script }}
@@ -116,12 +130,17 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
       - name: Checkout NeMo
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           path: ${{ github.run_id }}
+          persist-credentials: false
       - name: main
-        uses: ./.github/actions/test-template
+        uses: $/.github/actions/test-template
+        env:
+          RUN_PRODUCTION_KERNEL_TESTS: ${{ inputs.run_production_kernel_tests == 'false' && '0' || '1' }}
         with:
           runner: ${{ runner.name }}
           script: ${{ matrix.script }}

@@ -66,7 +66,9 @@ ENV PATH="${VIRTUAL_ENV}/bin:${PATH}:/root/.local/bin"
 
 RUN <<"EOF" bash -ex
 apt-get update
-apt-get install -y --only-upgrade --no-install-recommends \
+apt-get install -y --only-upgrade --no-install-recommends -o Acquire::Retries=0 \
+    apt \
+    libbrotli1 \
     libssl3t64 \
     openssl
 apt-get install -y \
@@ -219,7 +221,9 @@ mkdir -p /opt/automodel-src
 EOF
 
 COPY external/patches/flash_attn_4_varlen_gqa_dkv_accum_offset.patch /tmp/patches/
-RUN <<"EOF" bash -euxo pipefail
+COPY docker/uv_compiled_cache_key.py /tmp/uv_compiled_cache_key.py
+ARG UV_COMPILED_CACHE=0
+RUN --mount=type=cache,target=/tmp/uv-compiled <<"EOF" bash -euxo pipefail
 source /usr/local/bin/automodel-build-env
 uv pip install --upgrade \
     cmake \
@@ -240,14 +244,30 @@ elif [[ "${GPU_TARGET}" == "a100" ]]; then
     automodel_extra=compiled-a100
 fi
 cuda_flavor="$(nemo-cuda-flavor)"
-uv sync \
-    --inexact \
-    --link-mode copy \
-    --locked \
-    --extra all \
-    --extra "${cuda_flavor}" \
-    --extra "${automodel_extra}" \
+sync_args=(
+    --inexact
+    --link-mode copy
+    --locked
+    --extra all
+    --extra "${cuda_flavor}"
+    --extra "${automodel_extra}"
     --group test
+)
+(
+    if [[ "$UV_COMPILED_CACHE" == 1 ]]; then
+        unset UV_NO_CACHE
+        cache_key="$(CUDA_FLAVOR="${cuda_flavor}" python /tmp/uv_compiled_cache_key.py)"
+        export UV_CACHE_DIR="/tmp/uv-compiled/${cache_key}"
+        mkdir -p "$UV_CACHE_DIR"
+    fi
+    # Transformer Engine needs the locked cuDNN frontend headers before compilation.
+    uv sync "${sync_args[@]}" --no-install-package transformer-engine
+    uv sync "${sync_args[@]}"
+    if [[ "$UV_COMPILED_CACHE" == 1 ]]; then
+        uv cache prune --ci
+        du -sh "$UV_CACHE_DIR"/*
+    fi
+)
 nemo-install-cuda-python
 
 automodel_site_packages="$(
@@ -271,8 +291,9 @@ if [[ "${GPU_TARGET}" == "a100" ]]; then
 fi
 
 if [[ "${GPU_TARGET}" == "h100plus" ]]; then
-    # flash-attn-4 requires apache-tvm-ffi 0.1.11, while mamba-ssm
-    # currently constrains the solved environment to apache-tvm-ffi<=0.1.9.
+    # flash-attn-4 (not in uv.lock) requires apache-tvm-ffi 0.1.11. uv.lock now
+    # resolves 0.1.11 too (pyproject.toml overrides mamba-ssm's <=0.1.9 cap for
+    # transformer-engine's nvidia-cudnn-frontend), so this only pins it explicitly.
     # Keep CUTLASS and Quack at the versions resolved by uv.lock. Automodel
     # main now requires quack-kernels 0.6.1, which in turn requires CUTLASS
     # 4.6.0; installing the old 4.5.2 override leaves the runtime inconsistent.

@@ -26,7 +26,9 @@ from omegaconf import DictConfig, OmegaConf
 
 from nemo.collections.asr.parts.preprocessing.perturb import process_augmentations
 from nemo.collections.asr.parts.preprocessing.segment import AudioSegment
+from nemo.collections.asr.parts.utils.eou_utils import EOB_STRING, EOU_STRING  # noqa: F401 (re-exported)
 from nemo.collections.common.data.lhotse.audio_loading import LhotseAudioLoadingDatasetMixin
+from nemo.collections.common.data.lhotse.stateful_rng import StatefulRandomMixin
 from nemo.collections.common.tokenizers.aggregate_tokenizer import TokenizerWrapper
 from nemo.collections.common.tokenizers.tokenizer_spec import TokenizerSpec
 from nemo.core.neural_types import AudioSignal, LabelsType, LengthsType, NeuralType
@@ -36,8 +38,6 @@ NON_SPEECH_LABEL = 0
 SPEECH_LABEL = 1
 EOU_LABEL = 2
 EOB_LABEL = 3
-EOU_STRING = '<EOU>'
-EOB_STRING = '<EOB>'
 
 # These augmentations are not supported yet, since they will need to change the SOU/EOU timestamps
 EOU_INVALID_AUGMENTATIONS = ['random_segment', 'speed', 'time_stretch']
@@ -74,7 +74,7 @@ class RandomPaddingConfig:
     post_pad_duration: float = 3.0  # amount of right-padding when pad_distribution='constant'
 
 
-class LhotseSpeechToTextBpeEOUDataset(LhotseAudioLoadingDatasetMixin, torch.utils.data.Dataset):
+class LhotseSpeechToTextBpeEOUDataset(StatefulRandomMixin, LhotseAudioLoadingDatasetMixin, torch.utils.data.Dataset):
     """
     This dataset processes the audio data and the corresponding text data to generate the ASR labels,
     along with EOU labels for each frame. The audios used in this dataset should only contain speech with
@@ -138,6 +138,9 @@ class LhotseSpeechToTextBpeEOUDataset(LhotseAudioLoadingDatasetMixin, torch.util
         5) concatenate the pre-padding, audio, and post-padding to get the padded audio signal
         6) update the EOU labels accordingly
 
+    Random draws are restored on resume with ``use_stateful_dataloader=True`` (see the dataloading docs).
+    The ``augmentor`` perturbations draw from the same generator (see ``AudioAugmentor.rng``), including those
+    that read tarred audio (``audio_tar_filepaths``), which then read their files by random access.
     """
 
     @property
@@ -424,7 +427,7 @@ class LhotseSpeechToTextBpeEOUDataset(LhotseAudioLoadingDatasetMixin, torch.util
             padded_eou_targets: torch.Tensor of padded EOU labels, shape [T+padding]
             padded_eou_targets_len: torch.Tensor of padded EOU label length, shape [1]
         """
-        p = np.random.rand()
+        p = self.rng.random() if self.checkpointed_rng_enabled else np.random.rand()
         if self.padding_cfg is None or p > self.padding_cfg.prob:
             # don't apply padding
             eou_targets = self._repeat_eou_labels(eou_targets)
@@ -455,9 +458,16 @@ class LhotseSpeechToTextBpeEOUDataset(LhotseAudioLoadingDatasetMixin, torch.util
         post_padding_duration = None
 
         if self.padding_cfg.pad_distribution == 'uniform':
-            total_padding_duration = np.random.uniform(min_padding_duration, max_padding_duration)
+            if self.checkpointed_rng_enabled:
+                total_padding_duration = self.rng.uniform(min_padding_duration, max_padding_duration)
+            else:
+                total_padding_duration = np.random.uniform(min_padding_duration, max_padding_duration)
         elif self.padding_cfg.pad_distribution == 'normal':
-            total_padding_duration = np.random.normal(self.padding_cfg.normal_mean, self.padding_cfg.normal_std)
+            mean, std = self.padding_cfg.normal_mean, self.padding_cfg.normal_std
+            if self.checkpointed_rng_enabled:
+                total_padding_duration = self.rng.gauss(mean, std)
+            else:
+                total_padding_duration = np.random.normal(mean, std)
             total_padding_duration = max(min_padding_duration, min(max_padding_duration, total_padding_duration))
         elif self.padding_cfg.pad_distribution == 'constant':
             pass
@@ -471,9 +481,12 @@ class LhotseSpeechToTextBpeEOUDataset(LhotseAudioLoadingDatasetMixin, torch.util
             pre_padding_duration = total_padding_duration / 2
             post_padding_duration = total_padding_duration / 2
         else:
-            post_padding_duration = np.random.uniform(
-                self.padding_cfg.min_post_pad_duration, total_padding_duration - self.padding_cfg.min_pre_pad_duration
-            )
+            low = self.padding_cfg.min_post_pad_duration
+            high = total_padding_duration - self.padding_cfg.min_pre_pad_duration
+            if self.checkpointed_rng_enabled:
+                post_padding_duration = self.rng.uniform(low, high)
+            else:
+                post_padding_duration = np.random.uniform(low, high)
             pre_padding_duration = total_padding_duration - post_padding_duration
 
         if self.padding_cfg.max_pad_duration is not None:
@@ -518,7 +531,10 @@ class LhotseSpeechToTextBpeEOUDataset(LhotseAudioLoadingDatasetMixin, torch.util
             offset=0,
             duration=audio_len.item() / self.sample_rate,
         )
-        # Apply augmentation
+        # Apply augmentation with the dataset generator (checkpointed when enabled, else the global generators).
+        # Assign only when it changed: the assignment walks the perturbations to reach nested ones.
+        if self.augmentor.rng is not self.rng:
+            self.augmentor.rng = self.rng
         self.augmentor.perturb(audio_segment)
         audio = torch.from_numpy(audio_segment.samples).float()
         audio_len = audio.size(0)

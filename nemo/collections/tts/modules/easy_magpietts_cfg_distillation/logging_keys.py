@@ -18,6 +18,12 @@
 from enum import Enum
 
 
+ROLLOUT_TIMING_KEYS: list[str] = [
+    "rollout_generation_time",
+    "rollout_total_time",
+]
+
+
 class LossKey(str, Enum):
     """Enumeration of names used for logged loss values."""
 
@@ -75,12 +81,6 @@ class LanguageMetricKey(str, Enum):
     languages = "languages"
     cer_list = "cer_list"
     wer_list = "wer_list"
-
-
-ROLLOUT_TIMING_KEYS: list[str] = [
-    "rollout_generation_time",
-    "rollout_total_time",
-]
 
 
 MONITORED_KEYS_TRAIN: list[str] = [

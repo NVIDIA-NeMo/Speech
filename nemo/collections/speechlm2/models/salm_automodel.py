@@ -12,10 +12,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import math
 import re
 import warnings
-from collections import defaultdict
 from contextlib import contextmanager, nullcontext
+from functools import cached_property
 from typing import Any
 
 import torch
@@ -23,8 +24,9 @@ import torch.distributed as dist
 from lightning import LightningModule
 from omegaconf import DictConfig, OmegaConf
 from torch import Tensor
-from torch.distributed.fsdp import fully_shard, register_fsdp_forward_method
-from torch.distributed.tensor import DTensor
+from torch.distributed.device_mesh import DeviceMesh
+from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard, register_fsdp_forward_method
+from torch.distributed.tensor import DTensor, Partial, Replicate
 from torch.distributed.tensor.parallel import loss_parallel
 from transformers import GenerationConfig
 
@@ -33,6 +35,8 @@ from nemo.collections.common.tokenizers import AutoTokenizer
 from nemo.collections.speechlm2.data.salm_dataset import left_collate_vectors
 from nemo.collections.speechlm2.models.salm import _resolve_audios_in_prompt, replace_placeholders_and_build_targets
 from nemo.collections.speechlm2.one_logger import SALMThroughputPolicy
+from nemo.collections.speechlm2.parts import salm_automodel_metrics as metrics
+from nemo.collections.speechlm2.parts.asr_chunk_balancing import ASRChunkBalancing
 from nemo.collections.speechlm2.parts.automodel_lora import ensure_lora_trainable, make_peft_config, maybe_install_lora
 from nemo.collections.speechlm2.parts.encoder_chunking import encode_audio_with_optional_chunking
 from nemo.collections.speechlm2.parts.gc import GarbageCollectionManager
@@ -40,10 +44,7 @@ from nemo.collections.speechlm2.parts.hf_hub import HFHubMixin
 from nemo.collections.speechlm2.parts.mtp import (
     build_mtp_loss_fn,
     calculate_mtp_loss_with_per_depth,
-    calculate_mtp_teacher_forced_agreement,
-    compute_mtp_agreement_lengths,
     mtp_validation_forward,
-    vocab_parallel_argmax,
 )
 from nemo.collections.speechlm2.parts.multispeaker import build_speaker_tokens, maybe_init_lss_loss
 from nemo.collections.speechlm2.parts.optim_setup import configure_optimizers, is_frozen
@@ -53,6 +54,7 @@ from nemo.collections.speechlm2.parts.pretrained import (
     setup_speech_encoder,
     update_perception_output_dim,
 )
+from nemo.core.classes.common import safe_instantiate
 from nemo.core.neural_types import AudioSignal, LabelsType, LengthsType, MaskType, NeuralType
 from nemo.core.utils.lightning_utils import read_batch
 from nemo.lightning.callback_group import with_model_init_callbacks
@@ -63,6 +65,11 @@ from nemo.utils import logging, logging_mode
 @register_throughput_policy(SALMThroughputPolicy)
 @with_model_init_callbacks
 class SALMAutomodel(LightningModule, HFHubMixin):
+    # Compute dtype of weights stored in another dtype (``trainer.strategy.param_storage_dtype``); None otherwise.
+    _weight_compute_dtype: torch.dtype | None = None
+    _asr_chunk_balance: ASRChunkBalancing | None = None
+    _perception_fsdp_mesh: DeviceMesh | None = None
+
     def __init__(self, cfg) -> None:
         assert isinstance(cfg, dict), (
             "You must pass the config to SALMAutomodel as a Python dict to support hyperparameter serialization "
@@ -72,6 +79,10 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         self.save_hyperparameters()
         self.cfg = DictConfig(cfg)
         self.audio_locator_tag = self.cfg.audio_locator_tag
+
+        # Importing Automodel registers its config classes with HF AutoConfig, including model types that
+        # Transformers lacks; the tokenizer below reads the LLM's config.json through AutoConfig.
+        _import_automodel()
 
         tokenizer_src = self.cfg.get("tokenizer_path", None) or self.cfg.pretrained_llm
         self.tokenizer = AutoTokenizer(
@@ -91,9 +102,13 @@ class SALMAutomodel(LightningModule, HFHubMixin):
 
             self.ctc_timestamp = CTCTimestampCheckpoint(self.cfg.ctc_timestamp_artifact)
 
+        if self.cfg.get("balance_asr_encoder_chunks", False):
+            self._asr_chunk_balance = ASRChunkBalancing()
         self._use_fsdp = False
         self._use_tp = False
+        self._weight_compute_dtype = None
         self._garbage_collection = GarbageCollectionManager(self.cfg.get("gc_every_steps", None))
+        self._llm_num_loops: int | None = None  # this training step's loop count (see _llm_train_step_start)
         self._fused_linear_cross_entropy = None
         cross_entropy_backend = str(self.cfg.get("cross_entropy_backend", "eager"))
         if cross_entropy_backend not in ("eager", "fused_linear"):
@@ -151,12 +166,22 @@ class SALMAutomodel(LightningModule, HFHubMixin):
             return 1
         return int(device_mesh["cp"].size())
 
+    def _packed_token_alignment(self) -> int:
+        """Multiple that packed LLM token counts are padded to.
+
+        Transformer Engine FP8 GEMMs need the token count divisible by 16: the forward GEMM needs 8, and the
+        weight-gradient GEMM uses the token count as its leading dimension, which cuBLASLt requires to be a multiple
+        of 16.
+        """
+        te_fp8 = getattr(getattr(self.llm, "backend", None), "te_fp8", None)
+        return 16 if te_fp8 is not None else 1
+
     @property
     def embed_tokens(self):
-        """Navigate to the LLM's embedding layer (kept inside the LLM)."""
+        """The LLM's input embedding layer (kept inside the LLM)."""
         if self.llm is None:
             return None
-        return self.llm.model.embed_tokens
+        return self.llm.get_input_embeddings()
 
     def _embed_tokens(self, input_ids: torch.Tensor) -> torch.Tensor:
         """Embed token IDs using the LLM's embedding table.
@@ -165,14 +190,78 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         avoid triggering FSDP2 pre-forward hooks (which lazily initialize the
         child before the root LLM module, causing a ``RuntimeError``).
 
-        When the weight is a sharded ``DTensor`` (FSDP2), we ``full_tensor()``
-        it first to all-gather the complete embedding table — the same operation
-        FSDP2 performs inside the LLM's forward pass.
+        A sharded ``DTensor`` weight (FSDP2, optionally with tensor parallelism) is gathered whole first.
         """
-        weight = self.embed_tokens.weight
+        weight = self._in_compute_dtype(self.embed_tokens.weight)
         if isinstance(weight, DTensor):
-            weight = weight.full_tensor()
+            weight = self._gather_embedding_weight(weight)
         return torch.nn.functional.embedding(input_ids, weight)
+
+    def _gather_embedding_weight(self, weight: DTensor) -> torch.Tensor:
+        """Gather a sharded embedding weight whole, so that its gradient still reaches every shard correctly.
+
+        FSDP2 does not reduce the gradient of a weight read outside the LLM's forward, so the gather does it:
+        the gradient is summed over the data-parallel ranks, which embed different tokens, and averaged as FSDP2
+        does. Tensor-parallel ranks embed the same tokens, so each keeps its own shard of the gradient.
+        """
+        if not (weight.requires_grad and torch.is_grad_enabled()):
+            return weight.full_tensor()
+        mesh = weight.device_mesh
+        names = mesh.mesh_dim_names or (None,) * mesh.ndim
+        data_size = math.prod(mesh.size(dim) for dim, name in enumerate(names) if name != "tp")
+        dp_group = self._get_moe_dp_group()
+        dp_size = dp_group.size() if dp_group is not None else 1
+        if dp_size != data_size:
+            raise NotImplementedError(
+                "Training the LLM's input embedding needs its weight sharded over all data-parallel ranks "
+                f"(data-parallel size {dp_size}, the weight's data-parallel shards {data_size}). Freeze the embedding "
+                "or use FSDP2 on all data-parallel ranks."
+            )
+        if data_size == 1:
+            return weight.full_tensor()
+        full = weight.full_tensor(grad_placements=tuple(Replicate() if name == "tp" else Partial() for name in names))
+        full.register_hook(lambda grad: grad / data_size)
+        return full
+
+    def _lm_head_weight(self) -> torch.Tensor:
+        """The LM head's logit weight ``W`` (``logits = hidden @ W.T``), for fused linear CE.
+
+        A head whose logits are not a plain projection by its ``weight`` (e.g. a learned per-token logit scale)
+        provides ``W`` as ``logits_weight()``, with ``logits == hidden @ W.T``.
+        """
+        lm_head = self.llm.get_output_embeddings() if hasattr(self.llm, "get_output_embeddings") else None
+        if lm_head is None:
+            lm_head = self.llm.lm_head
+        return lm_head.logits_weight() if hasattr(lm_head, "logits_weight") else lm_head.weight
+
+    def _materialize_lm_weights(self, with_mtp: bool, dp_group) -> tuple[Tensor | None, Tensor | None]:
+        """LM-head logit weights materialized for the fused main CE and the fused MTP loss: ``(main, mtp)``.
+
+        When both losses are fused they share one materialization, so their gradients accumulate into one
+        reduce-scatter. With eager main CE (the LM head is applied inside the forward) a fused MTP loss still gets
+        the head's logit weight. With a separate parameter storage dtype, the stored weight is gathered first (its
+        gradient is reduced in the storage dtype) and then cast to the compute dtype. ``None`` lets a loss use its
+        own default.
+        """
+        main_materialize = getattr(getattr(self, "_fused_linear_cross_entropy", None), "materialize_lm_weight", None)
+        mtp_materialize = getattr(getattr(self, "_mtp_loss_fn", None), "materialize_lm_weight", None)
+        if not with_mtp or not callable(mtp_materialize):
+            return None, None
+        if callable(main_materialize):
+            shared = self._in_compute_dtype(main_materialize(self._lm_head_weight(), grad_reduce_group=dp_group))
+            return shared, shared
+        return None, self._in_compute_dtype(mtp_materialize(self._lm_head_weight(), grad_reduce_group=dp_group))
+
+    def _in_compute_dtype(self, weight: torch.Tensor) -> torch.Tensor:
+        """Cast a weight that is read outside its module's forward to the compute dtype.
+
+        With ``trainer.strategy.param_storage_dtype``, parameters are stored in another dtype than the compute dtype
+        and cast to it inside their module's forward. The embedding table and the LM head weight used by the fused
+        cross-entropy are read directly, so they get the same cast here. The cast keeps a sharded (``DTensor``)
+        weight's placements, and gradients flow back to the stored dtype.
+        """
+        dtype = self._weight_compute_dtype
+        return weight if dtype is None or weight.dtype == dtype else weight.to(dtype)
 
     @property
     def text_vocab_size(self):
@@ -233,16 +322,9 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         passed through Automodel's positional per-depth embedding contract.
         These values are absent for the BSHD path.
         """
-        # input_embeds: (B, T, H) for BSHD or (T_total, H) for THD packed
-        # (the THD shape mirrors Automodel's _shard_thd_chunk_for_te output —
-        # the model squeezes 3D inputs internally when qkv_format=="thd", so
-        # passing 2D directly skips that hop)
+        # The embeddings already contain the audio and text inputs. Automodel
+        # accepts input_ids=None for both padded BSHD and packed THD inputs.
         llm_input_ids = None
-        if llm_kwargs.get("qkv_format") == "thd":
-            # Automodel's THD preprocessor still squeezes input_ids even when
-            # inputs_embeds carries the real token/audio embeddings.
-            seq_len = input_embeds.shape[0] if input_embeds.ndim == 2 else input_embeds.shape[1]
-            llm_input_ids = torch.zeros((1, seq_len), device=input_embeds.device, dtype=torch.long)
 
         mtp_embed_inputs = tuple(llm_kwargs.pop("mtp_embed_inputs", ()))
         llm_positional_args = (llm_input_ids, *mtp_embed_inputs) if mtp_embed_inputs else ()
@@ -356,7 +438,7 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         spk_target_lengths = batch.get("spk_target_length", None)
         spk_target_cu_seqlens = batch.get("spk_target_cu_seqlens", None)
         cp_mesh, _, _ = get_cp_mesh(device_mesh)
-        fsdp_sync_group = get_perception_fsdp_group(device_mesh)
+        fsdp_sync_group = get_perception_fsdp_group(device_mesh, fsdp_mesh=self._perception_fsdp_mesh)
         packed_encoder_sequences = bool(self.cfg.get("packed_encoder_sequences", False))
         packed_encoder_cp = bool(self.cfg.get("packed_encoder_cp", False))
         audio_lens = batch["audio_lens"]
@@ -409,7 +491,11 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         if self.cfg.get("packed_sequences", False):
             from nemo.collections.speechlm2.parts.packed_sequences import prepare_packed_llm_inputs
 
-            te_fp8 = getattr(getattr(self.llm, "backend", None), "te_fp8", None)
+            text_embs = []
+
+            def embed_tokens(input_ids: torch.Tensor) -> torch.Tensor:
+                text_embs.append(self._embed_tokens(input_ids))
+                return text_embs[-1]
 
             ans = prepare_packed_llm_inputs(
                 input_ids=batch["input_ids"],
@@ -420,10 +506,11 @@ class SALMAutomodel(LightningModule, HFHubMixin):
                 placeholder_id=self.audio_locator_tag_id,
                 device_mesh=device_mesh,
                 mtp_num_depths=self._mtp_num_depths if include_mtp_inputs else 0,
-                embed_tokens=self._embed_tokens,
+                embed_tokens=embed_tokens,
                 text_cu_seqlens=batch.get("text_cu_seqlens"),
-                token_alignment=8 if te_fp8 is not None else 1,
+                token_alignment=self._packed_token_alignment(),
             )
+            ans["input_embeds"] = _keep_text_embedding_grad(ans["input_embeds"], text_embs)
             if dummy_audio_loss is not None:
                 ans["dummy_audio_loss"] = dummy_audio_loss
             return ans
@@ -437,9 +524,14 @@ class SALMAutomodel(LightningModule, HFHubMixin):
             placeholder_id=self.audio_locator_tag_id,
             replacements=audio_embs,
             target_ids=target_ids_full,
+            # Automodel's padded-batch kernels (TE padding attention, Mamba) assume right padding.
+            padding_side="right",
         )
+        input_embs = _keep_text_embedding_grad(input_embs, [text_embs])
         input_embs = input_embs[:, :-1]
-        attention_mask = attention_mask[:, :-1]
+        # A position is a real input only if it has a next token: this drops each row's last token,
+        # which is not always in the last column when rows are right-padded.
+        attention_mask = attention_mask[:, :-1] & attention_mask[:, 1:]
         target_ids = target_ids[:, 1:]
 
         # BSHD path runs only when CP is inactive (the fit-start validator
@@ -463,15 +555,57 @@ class SALMAutomodel(LightningModule, HFHubMixin):
             ans["dummy_audio_loss"] = dummy_audio_loss
         return ans
 
+    @cached_property
+    def _gradient_window(self) -> "_GradientWindow":
+        return _GradientWindow()
+
+    @cached_property
+    def _training_metrics(self) -> metrics.TrainingMetrics:
+        return metrics.TrainingMetrics()
+
     def on_fit_start(self) -> None:
         """Configure the DP-independent MoE auxiliary-loss backward scale."""
         self._validate_parallelism_compatibility()
         self._configure_moe_aux_loss_scaler()
+        self._gradient_window = _GradientWindow()
+        self._training_metrics = metrics.TrainingMetrics()
         self._garbage_collection.on_fit_start()
+        if self._asr_chunk_balance is not None:
+            self._asr_chunk_balance.setup_perception(
+                self.perception,
+                getattr(self, "_device_mesh", None),
+                self._perception_fsdp_mesh,
+                sequence_packed=self.cfg.get("packed_encoder_sequences", False),
+            )
+
+    def configure_callbacks(self):
+        callbacks = super().configure_callbacks()
+        if self._asr_chunk_balance is not None:
+            callbacks.append(self._asr_chunk_balance)
+        return callbacks
+
+    def on_train_epoch_end(self) -> None:
+        # An unsized iterator can end mid-window without an optimizer step.
+        self._training_metrics.discard_window()
+        super().on_train_epoch_end()
+
+    def optimizer_zero_grad(self, epoch: int, batch_idx: int, optimizer: torch.optim.Optimizer) -> None:
+        """Clear gradients only once per accumulation window."""
+        if self.trainer.accumulate_grad_batches == 1 or self._gradient_window.begin(
+            self.current_epoch, self.global_step
+        ):
+            super().optimizer_zero_grad(epoch, batch_idx, optimizer)
+
+    def on_before_backward(self, loss: Tensor) -> None:
+        """Clear stale gradients when Lightning missed the first microbatch."""
+        # Lightning 2.6 schedules zero_grad using the previous iterator batch index.
+        if self.trainer.accumulate_grad_batches > 1:
+            self.optimizer_zero_grad(self.current_epoch, self._gradient_window.batch_idx, self.trainer.optimizers[0])
 
     def optimizer_step(self, epoch, batch_idx, optimizer, optimizer_closure=None) -> None:
-        """Run configured manual GC after each completed optimizer step."""
+        """Publish the update before batch-end callbacks read their checkpoint monitors."""
         super().optimizer_step(epoch, batch_idx, optimizer, optimizer_closure)
+        self._training_metrics.log_update(self)
         self._garbage_collection.on_optimizer_step()
 
     def on_validation_start(self) -> None:
@@ -490,7 +624,7 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         """
         import os
 
-        from nemo.collections.speechlm2.parts.parallel import validate_parallelism_compatibility
+        from nemo.collections.speechlm2.parts.parallel import installed_version, validate_parallelism_compatibility
 
         cp_size = 1
         tp_size = 1
@@ -513,6 +647,8 @@ class SALMAutomodel(LightningModule, HFHubMixin):
             nvte_fused_attn=nvte_fused_attn,
             device_capability=device_capability,
             check_backward=check_backward,
+            te_version=installed_version("transformer-engine"),
+            flash_attn_4_version=installed_version("flash-attn-4"),
         )
         mtp_cfg = self.cfg.get("mtp", None)
         mtp_enabled = mtp_cfg is not None and bool(mtp_cfg.get("enabled", False))
@@ -527,8 +663,34 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         # ``dataloader_iter`` signature → Lightning selects
         # ``_DataLoaderIterDataFetcher`` (no prefetch) which is required for
         # bit-identical checkpoint resumption. See ``read_batch`` docstring.
-        batch, batch_idx = read_batch(dataloader_iter, self)
-        return self._training_step_batch(batch, batch_idx)
+        balancer = self._asr_chunk_balance
+        batches = balancer.stage_batches(dataloader_iter) if balancer is not None else nullcontext(dataloader_iter)
+        with batches as staged:
+            batch, batch_idx = read_batch(staged, self)
+            return self._training_step_batch(batch, batch_idx)
+
+    def _llm_train_step_start(self) -> None:
+        """Draw this step's recurrent loop count when the LLM has a loop schedule, and log it as ``num_loops``.
+
+        A looped LLM with a loop schedule (e.g. Dory) runs a different number of recurrent loops at each step.
+        Every training forward of the step then gets that count as ``num_loops``.
+        """
+        from nemo_automodel.components.training.loop_schedule import LoopScheduled
+
+        self._llm_num_loops = None
+        llm = _unwrap_compiled(getattr(self, "llm", None))
+        if not isinstance(llm, LoopScheduled) or llm.loop_schedule is None:
+            return
+        if self._trainer is not None:
+            step = int(self.trainer.global_step)
+        else:  # outside a trainer (e.g. tests): count the calls
+            step = getattr(self, "_llm_schedule_step", 0)
+            self._llm_schedule_step = step + 1
+        # Ranks that share a sequence through context parallelism must run the same number of loops.
+        dp_group = self._get_moe_dp_group(include_cp=False)
+        dp_rank, dp_size = (dp_group.rank(), dp_group.size()) if dp_group is not None else (0, 1)
+        self._llm_num_loops = int(llm.loop_schedule(step, dp_rank, dp_size))
+        metrics.log_loop_count(self, self._llm_num_loops)
 
     def _compute_training_cross_entropy_sum(
         self,
@@ -549,10 +711,13 @@ class SALMAutomodel(LightningModule, HFHubMixin):
             if hidden_states is None:
                 raise RuntimeError("Fused linear CE requires final hidden states from forward().")
             if lm_weight is None:
-                lm_head = self.llm.get_output_embeddings() if hasattr(self.llm, "get_output_embeddings") else None
-                if lm_head is None:
-                    lm_head = self.llm.lm_head
-                lm_weight = lm_head.weight
+                lm_weight = self._lm_head_weight()
+                if self._weight_compute_dtype is not None:
+                    # Gather the stored weight first (gradient reduction in the storage dtype), then cast.
+                    materialize = getattr(fused_linear_cross_entropy, "materialize_lm_weight", None)
+                    if callable(materialize):
+                        lm_weight = materialize(lm_weight, grad_reduce_group=dp_group)
+                    lm_weight = self._in_compute_dtype(lm_weight)
             loss_sum = fused_linear_cross_entropy(
                 hidden_states,
                 target_ids,
@@ -571,50 +736,43 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         return loss_sum, logits
 
     def _training_step_batch(self, batch: dict | None, batch_idx: int):
-        self._current_batch_idx = batch_idx
+        self._gradient_window.batch_idx = batch_idx
         for m in (self.perception.preprocessor, self.perception.encoder, self.llm):
             if is_frozen(m):
                 m.eval()
 
-        self._log_training_batch_debug(batch, batch_idx)
+        self._training_metrics.log_batch_debug(self, batch, batch_idx)
+        self._llm_train_step_start()
         if batch is None:
             batch = self._build_empty_training_batch()
         inputs = self.prepare_inputs(batch)
-        self._record_training_stats(batch, inputs)
-        forward_outputs = self(
-            inputs["input_embeds"],
-            attention_mask=inputs["attention_mask"],
-            **inputs.get("llm_kwargs", {}),
-        )
-        num_frames = (inputs["target_ids"] != -100).long().sum()
+        metrics.record_training_stats(self, batch, inputs)
+        llm_kwargs = dict(inputs.get("llm_kwargs", {}))
+        if self._llm_num_loops is not None:
+            llm_kwargs["num_loops"] = self._llm_num_loops
+        forward_outputs = self(inputs["input_embeds"], attention_mask=inputs["attention_mask"], **llm_kwargs)
+        num_targets = (inputs["target_ids"] != -100).long().sum()
 
         # Match Automodel's training recipe: normalize CE by the *global* token count across
         # the DP group rather than each rank's local count. With variable-length speech batches
         # a local normalizer makes every rank contribute a differently-scaled gradient, and
         # FSDP's gradient averaging doesn't recover the true global mean. All-reduce the
         # labeled-token count and scale the per-rank loss by ``dp_size`` so that FSDP's
-        # gradient averaging yields ``sum(rank_CE_sum) / num_frames_global``.
+        # gradient averaging yields ``sum(rank_CE_sum) / num_targets_global``.
         dp_group = self._get_moe_dp_group()
         dp_size = dp_group.size() if dp_group is not None else 1
         if dp_group is not None and dist.is_available() and dist.is_initialized():
-            num_frames_global = num_frames.clone()
-            dist.all_reduce(num_frames_global, op=dist.ReduceOp.SUM, group=dp_group)
+            num_targets_global = num_targets.clone()
+            dist.all_reduce(num_targets_global, op=dist.ReduceOp.SUM, group=dp_group)
         else:
-            num_frames_global = num_frames
-        num_frames_global = num_frames_global.clamp(min=1)
+            num_targets_global = num_targets
+        normalizer = num_targets_global.clamp(min=1)
 
         # The main and MTP fused losses both consume the full LM-head weight
         # outside the owning FSDP module. Gather it once and share the regular
         # tensor so their gradients accumulate into one reduce-scatter graph.
         mtp_h = forward_outputs.get("mtp_per_depth_h", None)
-        shared_lm_weight = None
-        main_materialize = getattr(getattr(self, "_fused_linear_cross_entropy", None), "materialize_lm_weight", None)
-        mtp_materialize = getattr(getattr(self, "_mtp_loss_fn", None), "materialize_lm_weight", None)
-        if mtp_h is not None and callable(main_materialize) and callable(mtp_materialize):
-            lm_head = self.llm.get_output_embeddings() if hasattr(self.llm, "get_output_embeddings") else None
-            if lm_head is None:
-                lm_head = self.llm.lm_head
-            shared_lm_weight = main_materialize(lm_head.weight, grad_reduce_group=dp_group)
+        shared_lm_weight, mtp_lm_weight = self._materialize_lm_weights(mtp_h is not None, dp_group)
 
         with loss_parallel():
             loss_sum, logits = self._compute_training_cross_entropy_sum(
@@ -623,27 +781,18 @@ class SALMAutomodel(LightningModule, HFHubMixin):
                 dp_group,
                 lm_weight=shared_lm_weight,
             )
-            loss = loss_sum * dp_size / num_frames_global
+            loss = loss_sum * dp_size / normalizer
         if (dummy_audio_loss := inputs.get("dummy_audio_loss")) is not None:
             loss = loss + dummy_audio_loss
 
         # Latent speaker supervision loss (auxiliary, optional).
-        if self.lss_loss is not None and num_frames > 0:
+        if self.lss_loss is not None and num_targets > 0:
             if isinstance(logits, DTensor):
                 logits = logits.full_tensor()
             log_probs = torch.nn.functional.log_softmax(logits.float(), dim=-1)
             loss = loss + self.lss_loss(log_probs=log_probs, labels=inputs["target_ids"])
 
-        # Display the local per-token CE so logged values stay on the same scale as before
-        # this fix. The gradient-carrying ``loss`` above is the globally-normalized quantity.
-        with torch.no_grad():
-            loss_display = loss_sum.detach() / num_frames.clamp(min=1)
-
-        # Multi-Token Prediction auxiliary loss. Compute the aggregate and per-head losses
-        # in one pass so WandB can show each MTP depth without repeating the expensive
-        # lm_head + CE work. ``mtp_loss`` keeps the same meaning as before: the weighted
-        # auxiliary loss added to the training objective after the DP-size correction.
-        mtp_metrics = {}
+        mtp_loss_output = None
         if mtp_h is not None:
             # Under packed THD multiple utterances share one token stream, so the
             # per-depth label roll must not predict the next sequence's first token
@@ -662,50 +811,24 @@ class SALMAutomodel(LightningModule, HFHubMixin):
                     labels=inputs["target_ids"],
                     model=self.llm,
                     scaling_factor=self._mtp_loss_scaling_factor,
-                    num_label_tokens=num_frames_global,
+                    num_label_tokens=normalizer,
                     grad_reduce_group=dp_group,
-                    lm_weight=shared_lm_weight,
+                    lm_weight=mtp_lm_weight,
                     cu_seqlens=mtp_cu_seqlens,
                     return_per_depth=True,
                 )
-                mtp_loss = mtp_loss_output.loss
-                mtp_raw_loss_by_head = mtp_loss_output.per_depth_losses
-            mtp_loss = dp_size * mtp_loss
-            mtp_raw_loss_by_head = [dp_size * head_loss for head_loss in mtp_raw_loss_by_head]
-            loss = loss + mtp_loss
-            mtp_metrics["mtp_loss"] = mtp_loss.detach()
-            for head_idx, head_loss in enumerate(mtp_raw_loss_by_head, start=1):
-                mtp_metrics[f"mtp_loss_unscaled/head_{head_idx}"] = head_loss.detach()
+            loss = loss + dp_size * mtp_loss_output.loss
 
-        # Input embeds shape is (B, T, H) for BSHD or (T, H) for THD packed.
-        input_embeds = inputs["input_embeds"]
-        if input_embeds.dim() == 2:
-            B, T = 1, input_embeds.shape[0]
-        else:
-            B, T = input_embeds.shape[:2]
-        ans = {
-            "loss": loss,
-            "learning_rate": (
-                torch.as_tensor(self.trainer.optimizers[0].param_groups[0]['lr'] if self._trainer is not None else 0)
-            ),
-            "batch_size": B,
-            "sequence_length": T,
-            "num_frames": num_frames.to(torch.float32),  # avoid warning
-            "num_frames_global": num_frames_global.to(torch.float32),
-            "target_to_input_ratio": num_frames / (B * T),
-            "padding_ratio": (batch["input_ids"] != self.text_pad_id).long().sum() / batch["input_ids"].numel(),
-        }
-        # batch_size kwarg is required by Lightning when training_step uses
-        # the ``dataloader_iter`` signature (it can't auto-infer otherwise).
-        self.log("loss", loss_display, on_step=True, prog_bar=True, batch_size=B)
-        if mtp_metrics:
-            self.log("mtp_loss", mtp_metrics.pop("mtp_loss"), on_step=True, prog_bar=True, batch_size=B)
-            self.log_dict(mtp_metrics, on_step=True, batch_size=B)
-        self.log_dict({k: v for k, v in ans.items() if k != "loss"}, on_step=True, batch_size=B)
-        if (packing_efficiency := batch.get("packing_efficiency")) is not None:
-            self.log("packing_efficiency", packing_efficiency, on_step=True, batch_size=B)
-        self.maybe_log_moe_metrics()
-        return ans
+        batch_metrics = self._training_metrics.record_batch(
+            self,
+            batch,
+            inputs,
+            loss_sum,
+            num_targets,
+            mtp_output=mtp_loss_output,
+            dp_size=dp_size,
+        )
+        return {"loss": loss, **batch_metrics}
 
     def _build_empty_training_batch(self) -> dict:
         """Return a tiny no-label batch for ranks whose local data was entirely skipped."""
@@ -736,159 +859,12 @@ class SALMAutomodel(LightningModule, HFHubMixin):
             "conversations": [],
         }
 
-    def _log_training_batch_debug(self, batch: dict | None, batch_idx: int) -> None:
-        cfg = getattr(self, "cfg", None)
-        if cfg is None:
-            return
-        max_logged = int(cfg.get("debug_log_training_batches", 2) or 0)
-        logged = getattr(self, "_debug_logged_training_batches", 0)
-        if logged >= max_logged:
-            return
-        self._debug_logged_training_batches = logged + 1
-
-        rank = dist.get_rank() if dist.is_available() and dist.is_initialized() else 0
-        if batch is None:
-            logging.warning(
-                "training_batch_debug "
-                f"rank={rank} batch_idx={batch_idx} batch=None; using empty no-label fallback batch"
-            )
-            return
-
-        def shape_of(key: str):
-            value = batch.get(key)
-            return tuple(value.shape) if torch.is_tensor(value) else None
-
-        audio_lens = batch.get("audio_lens")
-        if torch.is_tensor(audio_lens) and audio_lens.numel() > 0:
-            lens = audio_lens.detach()
-            audio_lens_min = int(lens.min().item())
-            audio_lens_max = int(lens.max().item())
-            audio_sec_max = audio_lens_max / float(self.sampling_rate)
-        else:
-            audio_lens_min = audio_lens_max = 0
-            audio_sec_max = 0.0
-
-        input_ids = batch.get("input_ids")
-        nonpad_tokens = None
-        if torch.is_tensor(input_ids):
-            nonpad_tokens = int((input_ids != self.text_pad_id).long().sum().detach().cpu().item())
-
-        loss_mask = batch.get("loss_mask")
-        loss_tokens = None
-        if torch.is_tensor(loss_mask):
-            loss_tokens = int(loss_mask.long().sum().detach().cpu().item())
-
-        logging.info(
-            "training_batch_debug "
-            f"rank={rank} batch_idx={batch_idx} "
-            f"input_ids_shape={shape_of('input_ids')} audios_shape={shape_of('audios')} "
-            f"packed_audio_samples_shape={shape_of('packed_audio_samples')} "
-            f"audio_lens_min={audio_lens_min} audio_lens_max={audio_lens_max} "
-            f"audio_sec_max={audio_sec_max:.2f} nonpad_tokens={nonpad_tokens} loss_tokens={loss_tokens} "
-            f"spk_targets_shape={shape_of('spk_targets')} "
-            f"encoder_chunk_size_seconds={self.cfg.get('encoder_chunk_size_seconds', None)} "
-            f"encoder_chunk_batch_size={self.cfg.get('encoder_chunk_batch_size', None)}"
-        )
-
-    def _record_training_stats(self, batch: dict, inputs: dict) -> None:
-        # Exact work counters consumed by training telemetry callbacks. In BSHD, the attention mask
-        # counts every real LLM input position. In THD, packed input metadata must
-        # come from pre-CP sequence lengths so CP/TP-local tensor shapes do not
-        # over- or under-count the global batch.
-        if inputs["attention_mask"] is not None:
-            num_tokens = inputs["attention_mask"].long().sum()
-        else:
-            num_tokens = inputs["num_tokens"]
-        text_cu_seqlens = batch.get("text_cu_seqlens")
-        num_examples = batch["input_ids"].shape[0] if text_cu_seqlens is None else text_cu_seqlens.numel() - 1
-        self._last_batch_num_tokens = num_tokens.detach() if torch.is_tensor(num_tokens) else int(num_tokens)
-        self._last_batch_num_examples = int(num_examples)
-
     def on_validation_epoch_start(self) -> None:
-        self._partial_val_loss_sums = defaultdict(list)
-        self._partial_val_corrects = defaultdict(list)
-        self._partial_val_num_frames = defaultdict(list)
-        self._partial_val_lss = defaultdict(list)
-        self._partial_val_mtp_correct = defaultdict(list)
-        self._partial_val_mtp_valid = defaultdict(list)
+        self._validation_metrics = metrics.ValidationMetrics()
 
     def on_validation_epoch_end(self) -> None:
-        val_losses = []
-        accuracies = []
-        reduction_group = self._get_moe_dp_group()
-        for name, vals in self._partial_val_loss_sums.items():
-            loss_sum = torch.stack(vals).sum()
-            correct = torch.stack(self._partial_val_corrects[name]).sum().to(loss_sum.dtype)
-            num_frames = torch.stack(self._partial_val_num_frames[name]).sum().to(loss_sum.dtype)
-            metric_sums = self._reduce_validation_metric_sums(
-                torch.stack([loss_sum, correct, num_frames]), reduction_group
-            )
-            num_frames = metric_sums[2].clamp(min=1)
-            val_loss = metric_sums[0] / num_frames
-            val_acc = metric_sums[1] / num_frames
-
-            self.log(f"val_loss_{name}", val_loss, on_epoch=True, sync_dist=True)
-            val_losses.append(val_loss)
-
-            self.log(f"val_acc_{name}", val_acc, on_epoch=True, sync_dist=True)
-            accuracies.append(val_acc)
-
-        self.log("val_loss", torch.stack(val_losses).mean(), on_epoch=True, sync_dist=True)
-        self.log("val_acc", torch.stack(accuracies).mean(), on_epoch=True, sync_dist=True)
-
-        if getattr(self, "lss_loss", None) is not None:
-            lss_vals = []
-            for name, vals in self._partial_val_lss.items():
-                val_lss = torch.stack(vals).mean()
-                self.log(f"val_lss_{name}", val_lss, on_epoch=True, sync_dist=True)
-                lss_vals.append(val_lss)
-            if lss_vals:
-                self.log("val_lss", torch.stack(lss_vals).mean(), on_epoch=True, sync_dist=True)
-
-        # Multi-Token Prediction teacher-forced agreement metrics. Each accumulated per-head
-        # count is already a prefix count: depth k contributes only when every draft through
-        # depth k agrees with verifier logits from the ground-truth-conditioned validation
-        # forward. This is a cheap quality proxy, not speculative-decoding acceptance: exact
-        # acceptance requires verifier forwards conditioned on each proposed draft prefix.
-        if self._partial_val_mtp_correct:
-            agreement_lengths = []
-            for name in self._partial_val_mtp_correct:
-                per_head, agreement_length = compute_mtp_agreement_lengths(
-                    self._partial_val_mtp_correct[name],
-                    self._partial_val_mtp_valid[name],
-                    reduce_sums=lambda values: self._reduce_validation_metric_sums(values, reduction_group),
-                )
-                for head_idx, p in enumerate(per_head, start=1):
-                    self.log(
-                        f"val_mtp_teacher_forced_agreement_{name}/head_{head_idx}",
-                        p,
-                        on_epoch=True,
-                        sync_dist=True,
-                    )
-                self.log(
-                    f"val_mtp_teacher_forced_prefix_length_{name}", agreement_length, on_epoch=True, sync_dist=True
-                )
-                agreement_lengths.append(agreement_length)
-            if agreement_lengths:
-                self.log(
-                    "val_mtp_teacher_forced_prefix_length",
-                    torch.stack(agreement_lengths).mean(),
-                    on_epoch=True,
-                    sync_dist=True,
-                )
-
-        self._partial_val_loss_sums.clear()
-        self._partial_val_corrects.clear()
-        self._partial_val_num_frames.clear()
-        self._partial_val_lss.clear()
-        self._partial_val_mtp_correct.clear()
-        self._partial_val_mtp_valid.clear()
-
-    def _reduce_validation_metric_sums(self, metric_sums: Tensor, group) -> Tensor:
-        if group is not None and dist.is_available() and dist.is_initialized():
-            metric_sums = metric_sums.clone()
-            dist.all_reduce(metric_sums, op=dist.ReduceOp.SUM, group=group)
-        return metric_sums
+        self._validation_metrics.log_epoch(self)
+        self._validation_metrics = None
 
     def validation_step(self, batch: dict, batch_idx: int):
         for name, dataset_batch in batch.items():
@@ -912,46 +888,9 @@ class SALMAutomodel(LightningModule, HFHubMixin):
                     attention_mask=inputs["attention_mask"],
                     **inputs.get("llm_kwargs", {}),
                 )
-            num_frames = (inputs["target_ids"] != -100).long().sum()
-            with loss_parallel():
-                logits = forward_outputs["logits"]
-                loss_sum = torch.nn.functional.cross_entropy(
-                    logits.reshape(-1, logits.size(-1)),
-                    inputs["target_ids"].reshape(-1),
-                    reduction="sum",
-                    ignore_index=-100,
-                )
-
-            if self.lss_loss is not None and num_frames > 0:
-                lss_logits = logits.full_tensor() if isinstance(logits, DTensor) else logits
-                log_probs = torch.nn.functional.log_softmax(lss_logits.float(), dim=-1)
-                lss_val = self.lss_loss(log_probs=log_probs, labels=inputs["target_ids"])
-                self._partial_val_lss[name].append(lss_val.detach())
-
-            verifier_predictions = vocab_parallel_argmax(logits)
-            preds = verifier_predictions.view(-1)
-            refs = inputs["target_ids"].reshape(-1)
-            preds = preds[refs != -100]
-            refs = refs[refs != -100]
-            correct = preds.eq(refs).sum()
-
-            self._partial_val_loss_sums[name].append(loss_sum.detach())
-            self._partial_val_corrects[name].append(correct.detach().to(loss_sum.dtype))
-            self._partial_val_num_frames[name].append(num_frames.detach().to(loss_sum.dtype))
-
-            # Multi-Token Prediction teacher-forced prefix agreement for each depth.
-            mtp_h = forward_outputs.get("mtp_per_depth_h", None)
-            if mtp_h is not None and not mtp_metrics_disabled_for_cp:
-                mtp_cu_seqlens = inputs.get("llm_kwargs", {}).get("cu_seqlens")
-                correct_by_head, valid_by_head = calculate_mtp_teacher_forced_agreement(
-                    mtp_per_depth_h=mtp_h,
-                    labels=inputs["target_ids"],
-                    model=self.llm,
-                    verifier_predictions=verifier_predictions,
-                    cu_seqlens=mtp_cu_seqlens,
-                )
-                self._partial_val_mtp_correct[name].append(torch.stack(correct_by_head).detach().to(torch.int64))
-                self._partial_val_mtp_valid[name].append(torch.stack(valid_by_head).detach().to(torch.int64))
+            self._validation_metrics.record_batch(
+                self, name, inputs, forward_outputs, include_mtp=not mtp_metrics_disabled_for_cp
+            )
 
     def on_test_epoch_start(self) -> None:
         return self.on_validation_epoch_start()
@@ -986,7 +925,7 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         acc = self.trainer.accumulate_grad_batches if self._trainer else 1
         if acc <= 1:
             return
-        batch_idx = getattr(self, '_current_batch_idx', 0)
+        batch_idx = self._gradient_window.batch_idx
         is_final = (batch_idx + 1) % acc == 0 or (batch_idx + 1) == self.trainer.num_training_batches
         if is_final:
             self.llm.prepare_for_final_backward()
@@ -995,6 +934,9 @@ class SALMAutomodel(LightningModule, HFHubMixin):
 
     def configure_gradient_clipping(self, optimizer, gradient_clip_val, gradient_clip_algorithm=None):
         """Override Lightning's gradient clipping to handle mixed FSDP device meshes.
+
+        With FSDP clipping enabled, a non-finite global norm raises a ``RuntimeError``
+        before any gradients are rescaled.
 
         When automodel parallelizes the LLM, some parameters end up as DTensors
         on the ``(dp_replicate, dp_shard_cp)`` mesh while others may be on the
@@ -1009,7 +951,8 @@ class SALMAutomodel(LightningModule, HFHubMixin):
 
         params = [p for group in optimizer.param_groups for p in group["params"] if p.grad is not None]
         if params:
-            _clip_grad_norm_impl(params, max_norm=gradient_clip_val)
+            norm = _clip_grad_norm_impl(params, max_norm=gradient_clip_val, error_if_nonfinite=True)
+            self._training_metrics.log_clipping(self, norm, gradient_clip_val)
 
     @torch.no_grad()
     def generate_ctc_timestamps(
@@ -1262,90 +1205,14 @@ class SALMAutomodel(LightningModule, HFHubMixin):
                         if module.bias is not None:
                             module.bias.requires_grad_(True)
 
-        moe_metrics_cfg = self.cfg.get("moe_metrics", None)
-        if moe_metrics_cfg is not None and moe_metrics_cfg.get("enabled", False):
-            from nemo_automodel.components.moe.load_balance_metrics import enable_load_balance_tracking
+        metrics.setup_moe_metrics(self)
 
-            enable_load_balance_tracking(self.llm)
-
-    def maybe_log_moe_metrics(self):
-        """Collect and log MoE load balance metrics.
-
-        All ranks must call this method (the all-reduce inside
-        ``collect_expert_loads`` is collective).  Metrics are logged via
-        Lightning's ``self.log_dict`` which respects ``log_every_n_steps``.
-        """
-        moe_metrics_cfg = self.cfg.get("moe_metrics", None)
-        if moe_metrics_cfg is None or not moe_metrics_cfg.get("enabled", False):
-            return
-
-        interval = int(moe_metrics_cfg.get("every_steps", 100))
-        if interval < 1:
-            raise ValueError("moe_metrics.every_steps must be positive")
-        step = int(self.global_step)
-        if step % interval:
-            return
-
-        from nemo_automodel.components.moe.load_balance_metrics import (
-            collect_expert_loads,
-            compute_brief_metrics,
-            compute_detailed_metrics,
-        )
-
-        dp_group = self._get_moe_dp_group()
-        layer_loads = collect_expert_loads(self.llm, dp_group=dp_group)
-        if not layer_loads:
-            return
-
-        # Routing counts are tiny, but the metric helpers perform reductions
-        # and dtype conversions on the tensors' current device. At the end of
-        # a packed training step the CUDA allocator can have effectively no
-        # headroom, so even ``load.mean()`` may fail. The distributed
-        # all-reduce above must happen on CUDA; after it completes, move the
-        # detached metric payload to CPU before doing any reporting math.
-        # Copy to CPU before converting dtype so ``.float()`` in the helper
-        # cannot allocate a temporary CUDA tensor.
-        layer_loads = {
-            name: {
-                **data,
-                "expert_load": data["expert_load"].detach().to(device="cpu"),
-                "aux_loss": (data["aux_loss"].detach().to(device="cpu") if data.get("aux_loss") is not None else None),
-            }
-            for name, data in layer_loads.items()
-        }
-
-        mode = moe_metrics_cfg.get("mode", "brief")
-        top_k = moe_metrics_cfg.get("top_k_experts", 5)
-
-        if mode == "detailed":
-            detailed_every = moe_metrics_cfg.get("detailed_every_steps", None)
-            if detailed_every is not None and step % detailed_every != 0:
-                metrics = compute_brief_metrics(layer_loads, top_k=top_k)
-            else:
-                metrics = compute_detailed_metrics(layer_loads, top_k=top_k)
-        else:
-            metrics = compute_brief_metrics(layer_loads, top_k=top_k)
-
-        # Lightning converts Python numbers to tensors on ``self.device``.
-        # Keep the reporting path CPU-only after the all-reduce by supplying
-        # explicit CPU scalar tensors to ``log_dict``.
-        metrics = {name: torch.as_tensor(value, device="cpu", dtype=torch.float32) for name, value in metrics.items()}
-
-        # ``batch_size=1`` is required when training_step uses the
-        # ``dataloader_iter`` flavor: Lightning cannot infer the batch size
-        # from the closure, and these MoE metrics are model-internal
-        # aggregates (load fractions, top-k expert utilization), so the
-        # per-call batch_size is just a logging-aggregation hint, not a true
-        # sample count. Without it Lightning raises
-        # ``MisconfigurationException`` on the very first training step.
-        self.log_dict(metrics, on_step=True, batch_size=1)
-
-    def _get_moe_dp_group(self):
+    def _get_moe_dp_group(self, include_cp: bool = True):
         """Return the DP process group for MoE metrics all-reduce.
 
         Mirrors Automodel's ``_get_dp_group(include_cp=True)`` pattern: prefers
         the ``dp_cp`` submesh (includes context parallelism) for the broadest
-        reduction, falling back to ``dp``. ``dp`` and ``dp_cp`` are flattened
+        reduction, falling back to ``dp``. ``include_cp=False`` always returns ``dp``. ``dp`` and ``dp_cp`` are flattened
         submeshes registered in ``device_mesh._flatten_mapping`` — they are not
         in ``mesh_dim_names`` of the root mesh, so resolve them via
         ``get_flat_mesh`` (same helper Automodel's ``base_recipe`` uses).
@@ -1359,7 +1226,7 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         from nemo_automodel.components.distributed.mesh_utils import get_flat_mesh
 
         try:
-            if "cp" in device_mesh.mesh_dim_names and device_mesh["cp"].size() > 1:
+            if include_cp and "cp" in device_mesh.mesh_dim_names and device_mesh["cp"].size() > 1:
                 return get_flat_mesh(device_mesh, "dp_cp").get_group()
             return get_flat_mesh(device_mesh, "dp").get_group()
         except KeyError:
@@ -1383,7 +1250,14 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         MoEAuxLossAutoScaler.main_loss_backward_scale = torch.tensor(1.0)
 
     def configure_optimizers(self):
-        return configure_optimizers(self)
+        from nemo_automodel.components.optim.hypersphere import UnitHypersphereWeights, register_hypersphere_projection
+
+        ans = configure_optimizers(self)
+        llm = _unwrap_compiled(self.llm)
+        if isinstance(llm, UnitHypersphereWeights):
+            # nGPT-style LLMs keep these weights at unit norm: every optimizer step ends by projecting them back.
+            register_hypersphere_projection(ans["optimizer"], llm)
+        return ans
 
     def _apply_mtp_training_mode(self, training_mode: str) -> None:
         """Apply the optimizer-facing parameter policy for an MTP run.
@@ -1468,6 +1342,29 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         elif hasattr(self.cfg, 'torch_dtype') and self.cfg.torch_dtype is not None:
             td = self.cfg.torch_dtype
             dtype = getattr(torch, td) if isinstance(td, str) else td
+        # ``trainer.strategy.param_storage_dtype`` (e.g. float32) stores the parameters in another dtype than the
+        # compute dtype above; FSDP2's mixed-precision policies cast them for computation. The strategy validates
+        # the precision and FSDP2 settings this requires. Without a trainer (inference, export) it does not apply.
+        storage_dtype = dtype
+        if self._trainer is not None:
+            storage_dtype = getattr(self._trainer.strategy, "param_storage_dtype", None) or dtype
+        separate_storage = storage_dtype != dtype
+        if separate_storage and (device_mesh is None or not _llm_is_fsdp2_sharded(device_mesh)):
+            # Without FSDP2 sharding (e.g. one rank) Automodel applies no mixed-precision policy to the LLM, so its
+            # parameters would compute in the storage dtype.
+            raise ValueError(
+                "trainer.strategy.param_storage_dtype needs the LLM sharded by FSDP2 (more than one data-parallel "
+                "rank under AutomodelParallelStrategy); it is not supported on a single rank."
+            )
+        if separate_storage:
+            if perception_mixed_precision is None:
+                llm_policy = getattr(getattr(self._trainer.strategy, "distributed_config", None), "mp_policy", None)
+                perception_mixed_precision = MixedPrecisionPolicy(
+                    param_dtype=dtype,
+                    reduce_dtype=getattr(llm_policy, "reduce_dtype", None) or torch.float32,
+                    cast_forward_inputs=False,
+                )
+            self._weight_compute_dtype = dtype
 
         if activation_checkpointing_perception is None and self._trainer is not None:
             activation_checkpointing_perception = getattr(
@@ -1578,10 +1475,24 @@ class SALMAutomodel(LightningModule, HFHubMixin):
                 OmegaConf.to_container(self.cfg.automodel_freeze_config, resolve=True)
             )
 
+        extra_automodel_kwargs = self.cfg.get("automodel_kwargs", None)
+        if extra_automodel_kwargs:
+            # Extra NeMoAutoModelForCausalLM arguments, e.g. a native Automodel LLM's constructor options or HF config
+            # fields; Automodel routes each key. Keys this class sets from its own config cannot be overridden here.
+            # A value with `_target_` is built into that object. Automodel must be imported first so its classes
+            # can be found.
+            _import_automodel()
+            extra_automodel_kwargs = safe_instantiate(extra_automodel_kwargs, _convert_="all")
+            reserved = set(automodel_kwargs) | {"pretrained_weights", "dtype", "trust_remote_code"}
+            clash = sorted(reserved & set(extra_automodel_kwargs))
+            if clash:
+                raise ValueError(f"model.automodel_kwargs cannot set {clash}: SALMAutomodel sets them itself.")
+            automodel_kwargs.update(extra_automodel_kwargs)
+
         self.llm = load_pretrained_automodel_llm(
             self.cfg.pretrained_llm,
             pretrained_weights=pretrained_llm_weights,
-            dtype=dtype,
+            dtype=storage_dtype,
             trust_remote_code=self.cfg.get("trust_remote_code", False),
             **automodel_kwargs,
         )
@@ -1625,7 +1536,15 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         # Without an explicit freeze policy, preserve the existing SFT defaults.
         perception_freeze_config = self.cfg.get("perception_freeze_config")
         if perception_freeze_config is None:
-            if dtype != torch.float32 and device_mesh is not None:
+            if separate_storage:
+                # Parameters keep the storage dtype; floating buffers (e.g. mel filterbanks) are not cast by FSDP2,
+                # so they take the compute dtype directly.
+                self.perception.to(dtype=storage_dtype)
+                for module in self.perception.modules():
+                    for name, buffer in module._buffers.items():
+                        if buffer is not None and buffer.is_floating_point():
+                            module._buffers[name] = buffer.to(dtype=dtype)
+            elif dtype != torch.float32 and device_mesh is not None:
                 self.perception.to(dtype=dtype)
         else:
             from nemo_automodel.components.models.common.utils import prepare_frozen_parameters_for_sharding
@@ -1633,7 +1552,7 @@ class SALMAutomodel(LightningModule, HFHubMixin):
 
             # The perception constructor uses FP32. Apply the same storage/compute
             # separation as the backbone before FSDP captures parameter identities.
-            self.perception.to(dtype=dtype)
+            self.perception.to(dtype=storage_dtype)
             apply_parameter_freezing(self.perception, OmegaConf.to_container(perception_freeze_config, resolve=True))
             compute_dtype = perception_mixed_precision.param_dtype if perception_mixed_precision is not None else None
             prepare_frozen_parameters_for_sharding(self.perception, compute_dtype)
@@ -1656,18 +1575,16 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         if device_mesh["tp"].size() > 1:
             self._use_tp = True
 
-        # Use the same FSDP mesh as automodel uses for the LLM so that
-        # gradient clipping can torch.stack norms from all parameters.
-        dim_names = device_mesh.mesh_dim_names
-        if "dp_replicate" in dim_names and "dp_shard_cp" in dim_names:
-            fsdp_mesh = device_mesh["dp_replicate", "dp_shard_cp"]
-        elif "dp_shard_cp" in dim_names:
-            fsdp_mesh = device_mesh["dp_shard_cp"]
-        else:
-            fsdp_mesh = device_mesh["dp"]
+        from nemo.collections.speechlm2.parts.cp_helpers import get_perception_fsdp_mesh
 
-        if fsdp_mesh.size() > 1:
+        balance_chunks = self._asr_chunk_balance is not None
+        fsdp_mesh = get_perception_fsdp_mesh(device_mesh, use_native_layout=balance_chunks)
+
+        # With a separate storage dtype the perception is FSDP2-wrapped even on one rank: its mixed-precision policy
+        # casts the stored parameters to the compute dtype.
+        if fsdp_mesh.size() > 1 or separate_storage:
             self._use_fsdp = True
+            self._perception_fsdp_mesh = fsdp_mesh if balance_chunks else None
             self.perception = _fully_shard_perception(
                 self.perception,
                 fsdp_mesh,
@@ -1716,6 +1633,21 @@ class SALMAutomodel(LightningModule, HFHubMixin):
                 {"name": "loss_mask", "type": NeuralType(("B", "T"), MaskType()), "seq_length": "output"},
             ],
         }
+
+
+class _GradientWindow:
+    """Track the current iterator batch and clear gradients once per optimizer update."""
+
+    def __init__(self):
+        self.batch_idx = 0
+        self._last_zeroed: tuple[int, int] | None = None
+
+    def begin(self, epoch: int, step: int) -> bool:
+        # A partial epoch can end without advancing global_step.
+        if self._last_zeroed == (epoch, step):
+            return False
+        self._last_zeroed = (epoch, step)
+        return True
 
 
 def _decode_timestamp_transcript(
@@ -1776,6 +1708,14 @@ def _fully_shard_perception(
                 "perception_fsdp_wrap_asr_layers=true requires perception.encoder.layers "
                 "or perception.encoder.asr_encoder.layers to be a non-empty torch.nn.ModuleList."
             )
+        if (
+            mixed_precision is not None
+            and mixed_precision.output_dtype is not None
+            and getattr(asr_encoder, "retain_packed_output_dropout_mask", False)
+        ):
+            raise ValueError(
+                "retain_packed_output_dropout_mask requires no FSDP output dtype cast on individual encoder layers."
+            )
         logging.info(
             "FSDP2-sharding %d perception ASR encoder layers before the perception root.",
             len(layers),
@@ -1812,3 +1752,43 @@ def _fully_shard_perception(
     perception = fully_shard(perception, mesh=mesh, **kwargs)
     register_fsdp_forward_method(perception, "forward_sequence_packed")
     return perception
+
+
+def _llm_is_fsdp2_sharded(device_mesh) -> bool:
+    """Whether Automodel shards the LLM with FSDP2 (and so applies its mixed-precision policy) on this mesh."""
+    from nemo_automodel.components.distributed.fsdp2 import fsdp2_sharding_enabled
+
+    return fsdp2_sharding_enabled(device_mesh)
+
+
+def _keep_text_embedding_grad(input_embeds: torch.Tensor, text_embeds: list[torch.Tensor]) -> torch.Tensor:
+    """Return ``input_embeds`` with a zero-weight dependency on every tensor in ``text_embeds``.
+
+    A trainable FSDP2 text embedding reduces its gradient across data-parallel ranks in the backward pass, so every
+    rank's backward must reach its text embeddings. A batch of audio placeholders only replaces all of them, and
+    without this dependency that rank would skip the reduction and stall the other ranks.
+    """
+    for embeds in text_embeds:
+        if embeds.requires_grad:
+            input_embeds = input_embeds + embeds.sum() * 0
+    return input_embeds
+
+
+def _unwrap_compiled(module):
+    """Return the module inside a ``torch.compile`` wrapper, or ``module`` itself."""
+    return getattr(module, "_orig_mod", module)
+
+
+def _import_automodel() -> None:
+    """Import NeMo Automodel, or explain how to install the version SALMAutomodel needs."""
+    try:
+        from nemo_automodel import NeMoAutoModelForCausalLM  # noqa: F401
+        from nemo_automodel.components.optim.hypersphere import UnitHypersphereWeights  # noqa: F401
+        from nemo_automodel.components.training.loop_schedule import LoopScheduled  # noqa: F401
+    except ImportError as e:
+        raise ImportError(
+            "SALMAutomodel needs a newer NeMo Automodel than the installed one (PyPI releases up to 0.7.0 are too "
+            "old). Install the pinned Automodel commit as shown in "
+            "https://docs.nvidia.com/nemo/speech/nightly/starthere/install.html#install-from-pypi, "
+            "or install NeMo Speech with `uv sync`."
+        ) from e

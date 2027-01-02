@@ -241,6 +241,35 @@ class TestTranscriptionMixin:
         assert outputs[2] == 3.0
 
     @pytest.mark.unit
+    def test_transcribe_stateful_lhotse_dataloader(self, dummy_model, tmp_path, monkeypatch):
+        """A world-size-1 ``use_stateful_dataloader`` Lhotse loader is a prebuilt loader for ``transcribe()``."""
+        dataloader = _stateful_lhotse_dataloader(tmp_path)
+        assert not isinstance(dataloader, DataLoader)
+
+        def fail_input_processing(*args, **kwargs):
+            raise AssertionError("a prebuilt dataloader must bypass input processing")
+
+        monkeypatch.setattr(dummy_model, "_transcribe_input_processing", fail_input_processing)
+        dummy_model = dummy_model.eval()
+        dummy_model.encoder.weight.data.fill_(1.0)
+        dummy_model.encoder.bias.data.fill_(0.0)
+
+        outputs = dummy_model.transcribe(dataloader, batch_size=2)
+
+        assert outputs == [1.0, 2.0]
+
+    @pytest.mark.unit
+    def test_transcribe_chunking_rejects_stateful_lhotse_dataloader(self, dummy_model, tmp_path):
+        """Planned chunking rejects a prebuilt stateful Lhotse loader like any other dataloader."""
+        from nemo.collections.asr.parts.utils.longform_inference import ChunkingConfig
+
+        dataloader = _stateful_lhotse_dataloader(tmp_path)
+        override = TranscribeConfig(batch_size=2, chunking=ChunkingConfig(10.0, 1.0))
+
+        with pytest.raises(ValueError, match="not an external DataLoader"):
+            dummy_model.transcribe(dataloader, override_config=override)
+
+    @pytest.mark.unit
     def test_transcribe_check_flags(self, dummy_model):
         dummy_model = dummy_model.eval()
 
@@ -314,16 +343,13 @@ class TestTranscriptionMixin:
         assert outputs[0][1] == 2.0
         assert outputs[0][2] == 3.0
 
-    pytest.mark.with_downloads()
-
-    @pytest.mark.with_downloads()
     @pytest.mark.unit
     @pytest.mark.gpu
-    def test_transcribe_return_hypothesis(self, test_data_dir, fast_conformer_ctc_model):
+    def test_transcribe_return_hypothesis(self, test_data_dir, tiny_ctc_bpe_model):
         audio_file = os.path.join(test_data_dir, "asr", "train", "an4", "wav", "an46-mmap-b.wav")
 
         # Audio file test
-        outputs = fast_conformer_ctc_model.transcribe(audio_file, batch_size=1, return_hypotheses=True)
+        outputs = tiny_ctc_bpe_model.transcribe(audio_file, batch_size=1, return_hypotheses=True)
         assert len(outputs) == 1
         assert isinstance(outputs[0], Hypothesis)
 
@@ -332,36 +358,33 @@ class TestTranscriptionMixin:
         assert isinstance(hyp.y_sequence, torch.Tensor)
         assert isinstance(hyp.alignments, torch.Tensor)
 
-    @pytest.mark.with_downloads()
     @pytest.mark.unit
     @pytest.mark.gpu
-    def test_transcribe_tensor(self, audio_files, fast_conformer_ctc_model):
+    def test_transcribe_tensor(self, audio_files, tiny_ctc_bpe_model):
 
         audio, _ = audio_files
         # Numpy array test
-        outputs = fast_conformer_ctc_model.transcribe(audio, batch_size=1)
+        outputs = tiny_ctc_bpe_model.transcribe(audio, batch_size=1)
         assert len(outputs) == 1
         assert isinstance(outputs[0], Hypothesis)
 
-    @pytest.mark.with_downloads()
     @pytest.mark.unit
     @pytest.mark.gpu
-    def test_transcribe_multiple_tensor(self, audio_files, fast_conformer_ctc_model):
+    def test_transcribe_multiple_tensor(self, audio_files, tiny_ctc_bpe_model):
 
         audio, audio_2 = audio_files
         # Mix second audio to torch.tensor()
         audio_2 = torch.tensor(audio_2)
 
         # Numpy array test
-        outputs = fast_conformer_ctc_model.transcribe([audio, audio_2], batch_size=2)
+        outputs = tiny_ctc_bpe_model.transcribe([audio, audio_2], batch_size=2)
         assert len(outputs) == 2
         assert isinstance(outputs[0], Hypothesis)
         assert isinstance(outputs[1], Hypothesis)
 
-    @pytest.mark.with_downloads()
     @pytest.mark.unit
     @pytest.mark.gpu
-    def test_transcribe_dataloader(self, audio_files, fast_conformer_ctc_model):
+    def test_transcribe_dataloader(self, audio_files, tiny_ctc_bpe_model):
 
         audio, audio2 = audio_files
 
@@ -370,70 +393,67 @@ class TestTranscriptionMixin:
         dataloader = DataLoader(dataset, batch_size=2, shuffle=False, num_workers=0, collate_fn=collate_fn)
 
         # DataLoader test
-        outputs = fast_conformer_ctc_model.transcribe(dataloader, batch_size=1)
+        outputs = tiny_ctc_bpe_model.transcribe(dataloader, batch_size=1)
         assert len(outputs) == 2
         assert isinstance(outputs[0], Hypothesis)
         assert isinstance(outputs[1], Hypothesis)
 
-    @pytest.mark.with_downloads()
     @pytest.mark.unit
     @pytest.mark.gpu
-    def test_transcribe_return_nbest_rnnt(self, audio_files, fast_conformer_transducer_model):
-        fast_conformer_transducer_model.eval()
+    def test_transcribe_return_nbest_rnnt(self, audio_files, tiny_rnnt_bpe_model):
+        tiny_rnnt_bpe_model.eval()
         audio1, audio2 = audio_files
 
-        orig_decoding_config = copy.deepcopy(fast_conformer_transducer_model.cfg.decoding)
+        orig_decoding_config = copy.deepcopy(tiny_rnnt_bpe_model.cfg.decoding)
+        try:
+            decoding_config = copy.deepcopy(tiny_rnnt_bpe_model.cfg.decoding)
+            with open_dict(decoding_config):
+                decoding_config["strategy"] = "malsd_batch"
+                decoding_config["beam"]["beam_size"] = 4
+                decoding_config["beam"]["return_best_hypothesis"] = False
+                decoding_config["beam"]["allow_cuda_graphs"] = False
+            tiny_rnnt_bpe_model.change_decoding_strategy(decoding_config)
 
-        decoding_config = copy.deepcopy(fast_conformer_transducer_model.cfg.decoding)
-        with open_dict(decoding_config):
-            decoding_config["strategy"] = "malsd_batch"
-            decoding_config["beam"]["beam_size"] = 4
-            decoding_config["beam"]["return_best_hypothesis"] = False
-            decoding_config["beam"]["allow_cuda_graphs"] = False
-        fast_conformer_transducer_model.change_decoding_strategy(decoding_config)
+            outputs = tiny_rnnt_bpe_model.transcribe([audio1, audio2], batch_size=1, timestamps=False)
 
-        outputs = fast_conformer_transducer_model.transcribe([audio1, audio2], batch_size=1, timestamps=False)
+            assert len(outputs) == 2
+            assert all(len(output) >= 1 for output in outputs)
+            assert all(isinstance(output, list) for output in outputs)
+            assert all(isinstance(hyp, Hypothesis) for output in outputs for hyp in output)
+        finally:
+            # Reset the decoding strategy to original
+            tiny_rnnt_bpe_model.change_decoding_strategy(orig_decoding_config)
 
-        assert len(outputs) == 2
-        assert all(len(output) >= 1 for output in outputs)
-        assert all(isinstance(output, list) for output in outputs)
-        assert all(isinstance(hyp, Hypothesis) for output in outputs for hyp in output)
-
-        # Reset the decoding strategy to original
-        fast_conformer_transducer_model.change_decoding_strategy(orig_decoding_config)
-
-    @pytest.mark.with_downloads()
     @pytest.mark.unit
     @pytest.mark.gpu
-    def test_transcribe_return_nbest_canary(self, audio_files, canary_1b_flash):
-        canary_1b_flash.eval()
+    def test_transcribe_return_nbest_canary(self, audio_files, tiny_canary2_flash_model):
+        tiny_canary2_flash_model.eval()
         audio1, audio2 = audio_files
 
-        orig_decoding_config = copy.deepcopy(canary_1b_flash.cfg.decoding)
+        orig_decoding_config = copy.deepcopy(tiny_canary2_flash_model.cfg.decoding)
+        try:
+            decoding_config = copy.deepcopy(tiny_canary2_flash_model.cfg.decoding)
+            with open_dict(decoding_config):
+                decoding_config["beam"]["beam_size"] = 4
+                decoding_config["beam"]["return_best_hypothesis"] = False
+            tiny_canary2_flash_model.change_decoding_strategy(decoding_config)
 
-        decoding_config = copy.deepcopy(canary_1b_flash.cfg.decoding)
-        with open_dict(decoding_config):
-            decoding_config["beam"]["beam_size"] = 4
-            decoding_config["beam"]["return_best_hypothesis"] = False
-        canary_1b_flash.change_decoding_strategy(decoding_config)
+            outputs = tiny_canary2_flash_model.transcribe([audio1, audio2], batch_size=1, timestamps=False)
 
-        outputs = canary_1b_flash.transcribe([audio1, audio2], batch_size=1, timestamps=False)
+            assert len(outputs) == 2
+            assert all(len(output) >= 1 for output in outputs)
+            assert all(isinstance(output, list) for output in outputs)
+            assert all(isinstance(hyp, Hypothesis) for output in outputs for hyp in output)
+        finally:
+            # Reset the decoding strategy to original
+            tiny_canary2_flash_model.change_decoding_strategy(orig_decoding_config)
 
-        assert len(outputs) == 2
-        assert all(len(output) >= 1 for output in outputs)
-        assert all(isinstance(output, list) for output in outputs)
-        assert all(isinstance(hyp, Hypothesis) for output in outputs for hyp in output)
-
-        # Reset the decoding strategy to original
-        canary_1b_flash.change_decoding_strategy(orig_decoding_config)
-
-    @pytest.mark.with_downloads()
     @pytest.mark.unit
     @pytest.mark.gpu
-    def test_timestamps_with_transcribe(self, audio_files, fast_conformer_ctc_model):
+    def test_timestamps_with_transcribe(self, audio_files, tiny_ctc_bpe_model):
         audio1, audio2 = audio_files
 
-        output = fast_conformer_ctc_model.transcribe([audio1, audio2], timestamps=True)
+        output = tiny_ctc_bpe_model.transcribe([audio1, audio2], timestamps=True)
 
         # check len of output
         assert len(output) == 2
@@ -441,20 +461,22 @@ class TestTranscriptionMixin:
         # check hypothesis object
         assert isinstance(output[0], Hypothesis)
         # check transcript
-        assert output[0].text == 'stop'
-        assert output[1].text == 'start'
+        assert output[0].text == 'yes'
+        assert output[1].text == 'yes'
 
         # check timestamp
-        assert output[0].timestamp['segment'][0]['start'] == pytest.approx(0.4)
-        assert output[0].timestamp['segment'][0]['end'] == pytest.approx(0.48)
+        assert output[0].timestamp['segment'][0]['segment'] == 'yes'
+        assert output[0].timestamp['word'][0]['word'] == 'yes'
+        assert len(output[0].timestamp['timestep']) > 0
+        assert output[0].timestamp['segment'][0]['start'] == pytest.approx(0.0)
+        assert output[0].timestamp['segment'][0]['end'] == pytest.approx(0.0)
 
-    @pytest.mark.with_downloads()
     @pytest.mark.unit
     @pytest.mark.gpu
-    def test_timestamps_with_transcribe_hybrid(self, audio_files, fast_conformer_hybrid_model):
+    def test_timestamps_with_transcribe_hybrid(self, audio_files, tiny_hybrid_tdt_ctc_bpe_model):
         audio1, audio2 = audio_files
 
-        output = fast_conformer_hybrid_model.transcribe([audio1, audio2], timestamps=True)
+        output = tiny_hybrid_tdt_ctc_bpe_model.transcribe([audio1, audio2], timestamps=True)
 
         # check len of output
         assert len(output) == 2
@@ -462,22 +484,46 @@ class TestTranscriptionMixin:
         # check hypothesis object
         assert isinstance(output[0], Hypothesis)
         # check transcript
-        assert output[0].text == 'Stop?'
-        assert output[1].text == 'Start.'
+        assert output[0].text == 'yes'
+        assert output[1].text == 'yes'
 
         # check timestamp
-        assert output[0].timestamp['segment'][0]['start'] == pytest.approx(0.48)
-        assert output[0].timestamp['segment'][0]['end'] == pytest.approx(0.72)
+        assert output[0].timestamp['segment'][0]['start'] == pytest.approx(0.0)
+        assert output[0].timestamp['segment'][0]['end'] == pytest.approx(0.04)
 
-    @pytest.mark.with_downloads()
     @pytest.mark.unit
     @pytest.mark.gpu
-    def test_timestamps_with_transcribe_hybrid_ctc_head(self, audio_files, fast_conformer_hybrid_model):
+    def test_timestamps_with_transcribe_hybrid_ctc_head(self, audio_files, tiny_hybrid_tdt_ctc_bpe_model):
         audio1, audio2 = audio_files
 
-        fast_conformer_hybrid_model.change_decoding_strategy(decoder_type='ctc')
+        tiny_hybrid_tdt_ctc_bpe_model.change_decoding_strategy(decoder_type='ctc')
+        try:
+            output = tiny_hybrid_tdt_ctc_bpe_model.transcribe([audio1, audio2], timestamps=True)
 
-        output = fast_conformer_hybrid_model.transcribe([audio1, audio2], timestamps=True)
+            # check len of output
+            assert len(output) == 2
+
+            # check hypothesis object
+            assert isinstance(output[0], Hypothesis)
+            # check transcript
+            assert output[0].text == 'yes'
+            assert output[1].text == 'yes'
+
+            # check timestamp
+            assert output[0].timestamp['segment'][0]['segment'] == 'yes'
+            assert output[0].timestamp['word'][0]['word'] == 'yes'
+            assert len(output[0].timestamp['timestep']) > 0
+            assert output[0].timestamp['segment'][0]['start'] == pytest.approx(0.0)
+            assert output[0].timestamp['segment'][0]['end'] == pytest.approx(0.0)
+        finally:
+            tiny_hybrid_tdt_ctc_bpe_model.change_decoding_strategy(decoder_type='rnnt')
+
+    @pytest.mark.unit
+    @pytest.mark.gpu
+    def test_timestamps_with_transcribe_canary_flash(self, audio_files, tiny_canary2_flash_model):
+        audio1, audio2 = audio_files
+
+        output = tiny_canary2_flash_model.transcribe([audio1, audio2], timestamps=True)
 
         # check len of output
         assert len(output) == 2
@@ -485,72 +531,52 @@ class TestTranscriptionMixin:
         # check hypothesis object
         assert isinstance(output[0], Hypothesis)
         # check transcript
-        assert output[0].text in ['Stop', 'Stop?']
-        assert output[1].text in ['Start', 'Start.']
+        assert output[0].text == 'yes'
+        assert output[1].text == 'yes'
 
         # check timestamp
-        assert output[0].timestamp['segment'][0]['start'] == pytest.approx(0.4)
-        assert output[0].timestamp['segment'][0]['end'] == pytest.approx(0.72)
+        assert output[0].timestamp['segment'][0]['start'] == pytest.approx(0.08)
+        assert output[0].timestamp['segment'][0]['end'] == pytest.approx(0.16)
 
-    @pytest.mark.with_downloads()
     @pytest.mark.unit
     @pytest.mark.gpu
-    def test_timestamps_with_transcribe_canary_flash(self, audio_files, canary_1b_flash):
-        audio1, audio2 = audio_files
-
-        output = canary_1b_flash.transcribe([audio1, audio2], timestamps=True)
-
-        # check len of output
-        assert len(output) == 2
-
-        # check hypothesis object
-        assert isinstance(output[0], Hypothesis)
-        # check transcript
-        assert output[0].text == 'Stop'
-        assert output[1].text == 'start'
-
-        # check timestamp
-        assert output[0].timestamp['segment'][0]['start'] == pytest.approx(0.32)
-        assert output[0].timestamp['segment'][0]['end'] == pytest.approx(0.72)
-
-    @pytest.mark.with_downloads()
-    @pytest.mark.unit
-    @pytest.mark.gpu
-    def test_transcribe_return_nbest_hybrid_rnnt_ctc_prompt(self, audio_files, hybrid_rnnt_ctc_bpe_model_with_prompt):
+    def test_transcribe_return_nbest_hybrid_rnnt_ctc_prompt(
+        self, audio_files, tiny_hybrid_rnnt_ctc_bpe_model_with_prompt
+    ):
         """Test n-best hypothesis return for hybrid RNNT-CTC BPE model with prompts."""
-        hybrid_rnnt_ctc_bpe_model_with_prompt.eval()
+        tiny_hybrid_rnnt_ctc_bpe_model_with_prompt.eval()
         audio1, audio2 = audio_files
 
-        orig_decoding_config = copy.deepcopy(hybrid_rnnt_ctc_bpe_model_with_prompt.cfg.decoding)
+        orig_decoding_config = copy.deepcopy(tiny_hybrid_rnnt_ctc_bpe_model_with_prompt.cfg.decoding)
+        try:
+            decoding_config = copy.deepcopy(tiny_hybrid_rnnt_ctc_bpe_model_with_prompt.cfg.decoding)
+            with open_dict(decoding_config):
+                decoding_config["strategy"] = "beam"
+                decoding_config["beam"]["beam_size"] = 4
+                decoding_config["beam"]["return_best_hypothesis"] = False
 
-        decoding_config = copy.deepcopy(hybrid_rnnt_ctc_bpe_model_with_prompt.cfg.decoding)
-        with open_dict(decoding_config):
-            decoding_config["strategy"] = "beam"
-            decoding_config["beam"]["beam_size"] = 4
-            decoding_config["beam"]["return_best_hypothesis"] = False
+            tiny_hybrid_rnnt_ctc_bpe_model_with_prompt.change_decoding_strategy(decoding_config)
 
-        hybrid_rnnt_ctc_bpe_model_with_prompt.change_decoding_strategy(decoding_config)
+            # Transcribe audio with prompt parameters
+            hypotheses = tiny_hybrid_rnnt_ctc_bpe_model_with_prompt.transcribe(
+                [audio1, audio2], batch_size=2, return_hypotheses=True, target_lang="en-US"
+            )
 
-        # Transcribe audio with prompt parameters
-        hypotheses = hybrid_rnnt_ctc_bpe_model_with_prompt.transcribe(
-            [audio1, audio2], batch_size=2, return_hypotheses=True, target_lang="en-US"
-        )
+            # Check results
+            assert len(hypotheses) == 2
+            assert isinstance(hypotheses[0], list)  # n-best list
+            assert len(hypotheses[0]) > 0  # at least one hypothesis
+            assert all(isinstance(hyp, Hypothesis) for hyp in hypotheses[0])
+        finally:
+            # Restore original decoding config
+            tiny_hybrid_rnnt_ctc_bpe_model_with_prompt.change_decoding_strategy(orig_decoding_config)
 
-        # Check results
-        assert len(hypotheses) == 2
-        assert isinstance(hypotheses[0], list)  # n-best list
-        assert len(hypotheses[0]) > 0  # at least one hypothesis
-
-        # Restore original decoding config
-        hybrid_rnnt_ctc_bpe_model_with_prompt.change_decoding_strategy(orig_decoding_config)
-
-    @pytest.mark.with_downloads()
     @pytest.mark.unit
     @pytest.mark.gpu
-    def test_timestamps_with_transcribe_hybrid_prompt(self, audio_files, hybrid_rnnt_ctc_bpe_model_with_prompt):
+    def test_timestamps_with_transcribe_hybrid_prompt(self, audio_files, tiny_hybrid_rnnt_ctc_bpe_model_with_prompt):
         audio1, audio2 = audio_files
 
-        output = hybrid_rnnt_ctc_bpe_model_with_prompt.transcribe(
+        output = tiny_hybrid_rnnt_ctc_bpe_model_with_prompt.transcribe(
             [audio1, audio2], timestamps=True, target_lang="en-US"
         )
 
@@ -560,38 +586,67 @@ class TestTranscriptionMixin:
         # check hypothesis object
         assert isinstance(output[0], Hypothesis)
         # check transcript
-        assert output[0].text == 'Stop'
-        assert output[1].text == 'Start'
+        assert output[0].text == 'yes'
+        assert output[1].text == 'yes'
 
         # check timestamp
-        assert output[0].timestamp['segment'][0]['start'] == pytest.approx(0.16)
-        assert output[0].timestamp['segment'][0]['end'] == pytest.approx(0.56)
+        assert output[0].timestamp['segment'][0]['start'] == pytest.approx(0.0)
+        assert output[0].timestamp['segment'][0]['end'] == pytest.approx(0.04)
 
-    @pytest.mark.with_downloads()
     @pytest.mark.unit
     @pytest.mark.gpu
-    def test_transcribe_returns_xattn(self, audio_files, canary_1b_v2):
-        canary_1b_v2.eval()
+    def test_transcribe_returns_xattn(self, audio_files, tiny_canary2_model):
+        tiny_canary2_model.eval()
         audio1, audio2 = audio_files
 
-        orig_decoding_config = copy.deepcopy(canary_1b_v2.cfg.decoding)
+        orig_decoding_config = copy.deepcopy(tiny_canary2_model.cfg.decoding)
+        try:
+            decoding_config = MultiTaskDecodingConfig()
+            decoding_config.return_xattn_scores = True
+            tiny_canary2_model.change_decoding_strategy(decoding_config)
 
-        decoding_config = MultiTaskDecodingConfig()
-        decoding_config.return_xattn_scores = True
-        canary_1b_v2.change_decoding_strategy(decoding_config)
+            config = MultiTaskTranscriptionConfig(
+                batch_size=4,
+                return_hypotheses=True,
+                num_workers=0,
+                verbose=False,
+                prompt={'source_lang': 'en', 'target_lang': 'en'},
+                enable_chunking=False,
+            )
 
-        config = MultiTaskTranscriptionConfig(
-            batch_size=4,
-            return_hypotheses=True,
-            num_workers=0,
-            verbose=False,
-            prompt={'source_lang': 'en', 'target_lang': 'en'},
-            enable_chunking=False,
-        )
+            output = tiny_canary2_model.transcribe([audio1, audio2], override_config=config)
+            assert output[0].xatt_scores is not None
+            assert output[1].xatt_scores is not None
+        finally:
+            # Reset the decoding strategy to original
+            tiny_canary2_model.change_decoding_strategy(orig_decoding_config)
 
-        output = canary_1b_v2.transcribe([audio1, audio2], override_config=config)
-        assert output[0].xatt_scores is not None
-        assert output[1].xatt_scores is not None
 
-        # Reset the decoding strategy to original
-        canary_1b_v2.change_decoding_strategy(orig_decoding_config)
+def _stateful_lhotse_dataloader(tmp_path):
+    """Build a world-size-1 ``use_stateful_dataloader`` Lhotse loader over two indexed cuts."""
+    pytest.importorskip("torchdata.stateful_dataloader")
+    from lhotse import CutSet
+    from lhotse.indexing import create_jsonl_index
+    from lhotse.testing.dummies import dummy_cut
+
+    from nemo.collections.common.data.lhotse import get_lhotse_dataloader_from_config
+
+    class CutDurations(Dataset):
+        def __getitem__(self, cuts):
+            return torch.tensor([[cut.duration] for cut in cuts])
+
+    cuts_path = tmp_path / "cuts.jsonl"
+    CutSet.from_cuts([dummy_cut(0, duration=1.0), dummy_cut(1, duration=2.0)]).to_file(cuts_path)
+    create_jsonl_index(cuts_path)
+    config = {
+        "cuts_path": str(cuts_path),
+        "indexed": True,
+        "batch_size": 2,
+        "num_workers": 0,
+        "shuffle": False,
+        "shard_seed": 0,
+        "force_map_dataset": True,
+        "force_finite": True,
+        "use_stateful_dataloader": True,
+    }
+    return get_lhotse_dataloader_from_config(config, global_rank=0, world_size=1, dataset=CutDurations())

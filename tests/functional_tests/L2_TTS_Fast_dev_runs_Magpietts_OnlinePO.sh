@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 coverage run -a --data-file=/workspace/.coverage --source=/workspace/nemo examples/tts/magpietts.py \
+HF_HUB_OFFLINE=1 TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 coverage run -a --data-file=/workspace/.coverage --source=/workspace/nemo examples/tts/magpietts.py \
     --config-name magpietts \
     +mode="onlinepo_train" \
     ~model.text_tokenizers.text_ce_tokenizer \
@@ -69,9 +69,11 @@ TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 coverage run -a --data-file=/workspace/.cover
     +val_ds_meta.an4.feature_dir=null \
     +init_from_ptl_ckpt="/home/TestData/tts/2506_SeenSpeaker/T5TTS--val_loss\=0.3125-epoch\=8.ckpt" \
     max_epochs=1 \
-    batch_size=2 \
+    batch_size=1 \
     +model.grpo_beta=0.0 \
-    +model.num_generations_per_item=6 \
+    +model.n_generations_per_item=2 \
+    +model.max_decoder_steps=32 \
+    +model.normalize_whisper_transcript=false \
     +model.reference_free=true \
     +model.inference_cfg_prob=0.0 \
     +model.inference_cfg_scale=2.5 \
@@ -110,6 +112,7 @@ TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 coverage run -a --data-file=/workspace/.cover
     model.optim.lr=2e-7 \
     ~model.optim.sched \
     +model.use_kv_cache_during_online_po=true \
+    exp_manager.create_checkpoint_callback=false \
     exp_manager.checkpoint_callback_params.monitor="val_cer_gt" \
     exp_manager.checkpoint_callback_params.mode="min" \
     trainer.precision=32 \

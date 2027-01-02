@@ -29,27 +29,76 @@ import pytest
 import torch
 
 # (model name, checkpoint file, decoder type)
+# Ordered for balanced 4-shard CI runtime (ASR_MODELS[shard::4]): each shard starts with a small fast
+# checkpoint so the GPU starts work immediately while larger checkpoints extract in the background.
 ASR_MODELS = [
-    ("nvidia/nemotron-speech-streaming-en-0.6b", "nvidia__nemotron-speech-streaming-en-0.6b.nemo", "rnnt"),
-    ("nvidia/parakeet-rnnt-0.6b", "nvidia__parakeet-rnnt-0.6b.nemo", "rnnt"),
+    ("nvidia/stt_en_fastconformer_ctc_large", "nvidia__stt_en_fastconformer_ctc_large.nemo", "ctc"),
+    ("nvidia/stt_pt_fastconformer_hybrid_large_pc", "nvidia__stt_pt_fastconformer_hybrid_large_pc.nemo", "rnnt"),
+    ("nvidia/stt_it_fastconformer_hybrid_large_pc", "nvidia__stt_it_fastconformer_hybrid_large_pc.nemo", "rnnt"),
+    ("nvidia/stt_en_fastconformer_tdt_large", "nvidia__stt_en_fastconformer_tdt_large.nemo", "tdt"),
+    ("nvidia/parakeet-tdt-0.6b-v3", "nvidia__parakeet-tdt-0.6b-v3.nemo", "tdt"),
     ("nvidia/parakeet-rnnt-1.1b", "nvidia__parakeet-rnnt-1.1b.nemo", "rnnt"),
-    ("nvidia/parakeet-rnnt-110m-da-dk", "nvidia__parakeet-rnnt-110m-da-dk.nemo", "rnnt"),
+    ("nvidia/parakeet-tdt_ctc-0.6b-ja", "nvidia__parakeet-tdt_ctc-0.6b-ja.nemo", "tdt"),
+    ("nvidia/parakeet-tdt_ctc-1.1b", "nvidia__parakeet-tdt_ctc-1.1b.nemo", "tdt"),
+    ("nvidia/stt_en_fastconformer_transducer_xxlarge", "nvidia__stt_en_fastconformer_transducer_xxlarge.nemo", "rnnt"),
     (
         "nvidia/stt_ar_fastconformer_hybrid_large_pc_v1.0",
         "nvidia__stt_ar_fastconformer_hybrid_large_pc_v1.0.nemo",
         "rnnt",
     ),
+    ("nvidia/stt_en_fastconformer_ctc_xxlarge", "nvidia__stt_en_fastconformer_ctc_xxlarge.nemo", "ctc"),
+    ("nvidia/parakeet-tdt-1.1b", "nvidia__parakeet-tdt-1.1b.nemo", "tdt"),
+    (
+        "stt_multilingual_fastconformer_hybrid_large_pc_blend_eu",
+        "stt_multilingual_fastconformer_hybrid_large_pc_blend_eu.nemo",
+        "rnnt",
+    ),
+    ("nvidia/parakeet-rnnt-0.6b", "nvidia__parakeet-rnnt-0.6b.nemo", "rnnt"),
+    ("nvidia/parakeet-ctc-1.1b", "nvidia__parakeet-ctc-1.1b.nemo", "ctc"),
+    ("nvidia/nemotron-speech-streaming-en-0.6b", "nvidia__nemotron-speech-streaming-en-0.6b.nemo", "rnnt"),
+    ("nvidia/stt_en_fastconformer_transducer_xlarge", "nvidia__stt_en_fastconformer_transducer_xlarge.nemo", "rnnt"),
+    ("nvidia/parakeet-tdt-0.6b-v2", "nvidia__parakeet-tdt-0.6b-v2.nemo", "tdt"),
+    ("nvidia/stt_es_fastconformer_hybrid_large_pc_nc", "nvidia__stt_es_fastconformer_hybrid_large_pc_nc.nemo", "rnnt"),
+    ("nvidia/stt_en_fastconformer_hybrid_large_pc", "nvidia__stt_en_fastconformer_hybrid_large_pc.nemo", "rnnt"),
+    ("nvidia/stt_en_fastconformer_transducer_large", "nvidia__stt_en_fastconformer_transducer_large.nemo", "rnnt"),
+    ("nvidia/parakeet-ctc-0.6b-Vietnamese", "nvidia__parakeet-ctc-0.6b-Vietnamese.nemo", "ctc"),
+    ("nvidia/parakeet-ctc-0.6b", "nvidia__parakeet-ctc-0.6b.nemo", "ctc"),
+    ("nvidia/stt_en_fastconformer_ctc_xlarge", "nvidia__stt_en_fastconformer_ctc_xlarge.nemo", "ctc"),
+    (
+        "nvidia/stt_ka_fastconformer_hybrid_transducer_ctc_large_streaming_80ms_pc",
+        "nvidia__stt_ka_fastconformer_hybrid_transducer_ctc_large_streaming_80ms_pc.nemo",
+        "rnnt",
+    ),
+    (
+        "nvidia/stt_en_fastconformer_hybrid_large_streaming_multi",
+        "nvidia__stt_en_fastconformer_hybrid_large_streaming_multi.nemo",
+        "rnnt",
+    ),
+    ("nvidia/parakeet-rnnt-110m-da-dk", "nvidia__parakeet-rnnt-110m-da-dk.nemo", "rnnt"),
     (
         "nvidia/stt_ar_fastconformer_hybrid_large_pcd_v1.0",
         "nvidia__stt_ar_fastconformer_hybrid_large_pcd_v1.0.nemo",
         "rnnt",
     ),
-    ("nvidia/stt_be_fastconformer_hybrid_large_pc", "nvidia__stt_be_fastconformer_hybrid_large_pc.nemo", "rnnt"),
+    ("nvidia/stt_ka_fastconformer_hybrid_large_pc", "nvidia__stt_ka_fastconformer_hybrid_large_pc.nemo", "rnnt"),
+    ("nvidia/stt_ru_fastconformer_hybrid_large_pc", "nvidia__stt_ru_fastconformer_hybrid_large_pc.nemo", "rnnt"),
+    ("nvidia/stt_kk_ru_fastconformer_hybrid_large", "nvidia__stt_kk_ru_fastconformer_hybrid_large.nemo", "rnnt"),
+    ("nvidia/stt_hy_fastconformer_hybrid_large_pc", "nvidia__stt_hy_fastconformer_hybrid_large_pc.nemo", "rnnt"),
+    ("nvidia/stt_nl_fastconformer_hybrid_large_pc", "nvidia__stt_nl_fastconformer_hybrid_large_pc.nemo", "rnnt"),
     ("nvidia/stt_de_fastconformer_hybrid_large_pc", "nvidia__stt_de_fastconformer_hybrid_large_pc.nemo", "rnnt"),
-    ("nvidia/stt_en_fastconformer_hybrid_large_pc", "nvidia__stt_en_fastconformer_hybrid_large_pc.nemo", "rnnt"),
     (
-        "nvidia/stt_en_fastconformer_hybrid_large_streaming_multi",
-        "nvidia__stt_en_fastconformer_hybrid_large_streaming_multi.nemo",
+        "stt_en_fastconformer_hybrid_large_streaming_1040ms",
+        "stt_en_fastconformer_hybrid_large_streaming_1040ms.nemo",
+        "rnnt",
+    ),
+    ("nvidia/stt_fa_fastconformer_hybrid_large", "nvidia__stt_fa_fastconformer_hybrid_large.nemo", "rnnt"),
+    ("nvidia/stt_es_fastconformer_hybrid_large_pc", "nvidia__stt_es_fastconformer_hybrid_large_pc.nemo", "rnnt"),
+    ("nvidia/stt_fr_fastconformer_hybrid_large_pc", "nvidia__stt_fr_fastconformer_hybrid_large_pc.nemo", "rnnt"),
+    ("nvidia/stt_uz_fastconformer_hybrid_large_pc", "nvidia__stt_uz_fastconformer_hybrid_large_pc.nemo", "rnnt"),
+    ("nvidia/stt_be_fastconformer_hybrid_large_pc", "nvidia__stt_be_fastconformer_hybrid_large_pc.nemo", "rnnt"),
+    (
+        "nvidia/stt_en_fastconformer_hybrid_medium_streaming_80ms_pc",
+        "nvidia__stt_en_fastconformer_hybrid_medium_streaming_80ms_pc.nemo",
         "rnnt",
     ),
     (
@@ -57,57 +106,10 @@ ASR_MODELS = [
         "nvidia__stt_en_fastconformer_hybrid_medium_streaming_80ms.nemo",
         "rnnt",
     ),
-    (
-        "nvidia/stt_en_fastconformer_hybrid_medium_streaming_80ms_pc",
-        "nvidia__stt_en_fastconformer_hybrid_medium_streaming_80ms_pc.nemo",
-        "rnnt",
-    ),
-    ("nvidia/stt_en_fastconformer_transducer_large", "nvidia__stt_en_fastconformer_transducer_large.nemo", "rnnt"),
-    ("nvidia/stt_en_fastconformer_transducer_xlarge", "nvidia__stt_en_fastconformer_transducer_xlarge.nemo", "rnnt"),
-    ("nvidia/stt_en_fastconformer_transducer_xxlarge", "nvidia__stt_en_fastconformer_transducer_xxlarge.nemo", "rnnt"),
-    ("nvidia/stt_es_fastconformer_hybrid_large_pc", "nvidia__stt_es_fastconformer_hybrid_large_pc.nemo", "rnnt"),
-    ("nvidia/stt_es_fastconformer_hybrid_large_pc_nc", "nvidia__stt_es_fastconformer_hybrid_large_pc_nc.nemo", "rnnt"),
-    ("nvidia/stt_fa_fastconformer_hybrid_large", "nvidia__stt_fa_fastconformer_hybrid_large.nemo", "rnnt"),
-    ("nvidia/stt_fr_fastconformer_hybrid_large_pc", "nvidia__stt_fr_fastconformer_hybrid_large_pc.nemo", "rnnt"),
-    ("nvidia/stt_hr_fastconformer_hybrid_large_pc", "nvidia__stt_hr_fastconformer_hybrid_large_pc.nemo", "rnnt"),
-    ("nvidia/stt_hy_fastconformer_hybrid_large_pc", "nvidia__stt_hy_fastconformer_hybrid_large_pc.nemo", "rnnt"),
-    ("nvidia/stt_it_fastconformer_hybrid_large_pc", "nvidia__stt_it_fastconformer_hybrid_large_pc.nemo", "rnnt"),
-    ("nvidia/stt_ka_fastconformer_hybrid_large_pc", "nvidia__stt_ka_fastconformer_hybrid_large_pc.nemo", "rnnt"),
-    (
-        "nvidia/stt_ka_fastconformer_hybrid_transducer_ctc_large_streaming_80ms_pc",
-        "nvidia__stt_ka_fastconformer_hybrid_transducer_ctc_large_streaming_80ms_pc.nemo",
-        "rnnt",
-    ),
-    ("nvidia/stt_kk_ru_fastconformer_hybrid_large", "nvidia__stt_kk_ru_fastconformer_hybrid_large.nemo", "rnnt"),
-    ("nvidia/stt_nl_fastconformer_hybrid_large_pc", "nvidia__stt_nl_fastconformer_hybrid_large_pc.nemo", "rnnt"),
-    ("nvidia/stt_pl_fastconformer_hybrid_large_pc", "nvidia__stt_pl_fastconformer_hybrid_large_pc.nemo", "rnnt"),
-    ("nvidia/stt_pt_fastconformer_hybrid_large_pc", "nvidia__stt_pt_fastconformer_hybrid_large_pc.nemo", "rnnt"),
-    ("nvidia/stt_ru_fastconformer_hybrid_large_pc", "nvidia__stt_ru_fastconformer_hybrid_large_pc.nemo", "rnnt"),
-    ("nvidia/stt_ua_fastconformer_hybrid_large_pc", "nvidia__stt_ua_fastconformer_hybrid_large_pc.nemo", "rnnt"),
-    ("nvidia/stt_uz_fastconformer_hybrid_large_pc", "nvidia__stt_uz_fastconformer_hybrid_large_pc.nemo", "rnnt"),
-    (
-        "stt_en_fastconformer_hybrid_large_streaming_1040ms",
-        "stt_en_fastconformer_hybrid_large_streaming_1040ms.nemo",
-        "rnnt",
-    ),
-    (
-        "stt_multilingual_fastconformer_hybrid_large_pc_blend_eu",
-        "stt_multilingual_fastconformer_hybrid_large_pc_blend_eu.nemo",
-        "rnnt",
-    ),
-    ("nvidia/parakeet-tdt-0.6b-v2", "nvidia__parakeet-tdt-0.6b-v2.nemo", "tdt"),
-    ("nvidia/parakeet-tdt-0.6b-v3", "nvidia__parakeet-tdt-0.6b-v3.nemo", "tdt"),
-    ("nvidia/parakeet-tdt-1.1b", "nvidia__parakeet-tdt-1.1b.nemo", "tdt"),
-    ("nvidia/parakeet-tdt_ctc-0.6b-ja", "nvidia__parakeet-tdt_ctc-0.6b-ja.nemo", "tdt"),
-    ("nvidia/parakeet-tdt_ctc-1.1b", "nvidia__parakeet-tdt_ctc-1.1b.nemo", "tdt"),
     ("nvidia/parakeet-tdt_ctc-110m", "nvidia__parakeet-tdt_ctc-110m.nemo", "tdt"),
-    ("nvidia/stt_en_fastconformer_tdt_large", "nvidia__stt_en_fastconformer_tdt_large.nemo", "tdt"),
-    ("nvidia/parakeet-ctc-0.6b", "nvidia__parakeet-ctc-0.6b.nemo", "ctc"),
-    ("nvidia/parakeet-ctc-0.6b-Vietnamese", "nvidia__parakeet-ctc-0.6b-Vietnamese.nemo", "ctc"),
-    ("nvidia/parakeet-ctc-1.1b", "nvidia__parakeet-ctc-1.1b.nemo", "ctc"),
-    ("nvidia/stt_en_fastconformer_ctc_large", "nvidia__stt_en_fastconformer_ctc_large.nemo", "ctc"),
-    ("nvidia/stt_en_fastconformer_ctc_xlarge", "nvidia__stt_en_fastconformer_ctc_xlarge.nemo", "ctc"),
-    ("nvidia/stt_en_fastconformer_ctc_xxlarge", "nvidia__stt_en_fastconformer_ctc_xxlarge.nemo", "ctc"),
+    ("nvidia/stt_pl_fastconformer_hybrid_large_pc", "nvidia__stt_pl_fastconformer_hybrid_large_pc.nemo", "rnnt"),
+    ("nvidia/stt_hr_fastconformer_hybrid_large_pc", "nvidia__stt_hr_fastconformer_hybrid_large_pc.nemo", "rnnt"),
+    ("nvidia/stt_ua_fastconformer_hybrid_large_pc", "nvidia__stt_ua_fastconformer_hybrid_large_pc.nemo", "rnnt"),
 ]
 
 MODEL_DIR = os.environ.get(
@@ -117,14 +119,25 @@ MODEL_DIR = os.environ.get(
 _DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 _SHARD = int(os.environ.get("NEMO_MODEL_SUPPORT_SHARD", "0"))
 _NUM_SHARDS = int(os.environ.get("NEMO_MODEL_SUPPORT_NUM_SHARDS", "1"))
+_SHARD_MODELS = ASR_MODELS[_SHARD::_NUM_SHARDS]
+
+
+@pytest.fixture(scope="module")
+def _asr_archive_prefetcher():
+    from e2e_utils import NemoArchivePrefetcher
+
+    paths = [os.path.join(MODEL_DIR, nemo_file) for _, nemo_file, _ in _SHARD_MODELS]
+    with NemoArchivePrefetcher(paths, max_workers=4, prefetch=4) as prefetcher:
+        yield prefetcher
 
 
 @pytest.fixture(
     scope="module",
-    params=ASR_MODELS[_SHARD::_NUM_SHARDS],
+    params=_SHARD_MODELS,
     ids=lambda params: params[0],
 )
-def model_and_decoder_type(request):
+def model_and_decoder_type(request, _asr_archive_prefetcher):
+    from e2e_utils import restore_from_extracted
     from nemo.collections.asr.models import ASRModel
 
     _, nemo_file, decoder_type = request.param
@@ -133,7 +146,13 @@ def model_and_decoder_type(request):
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
-    model = ASRModel.restore_from(os.path.join(MODEL_DIR, nemo_file), map_location="cpu").to(_DEVICE)
+
+    filepath = os.path.join(MODEL_DIR, nemo_file)
+    extracted_dir = _asr_archive_prefetcher.acquire(filepath)
+    try:
+        model = restore_from_extracted(ASRModel, filepath, extracted_dir, map_location=_DEVICE)
+    finally:
+        _asr_archive_prefetcher.release(filepath)
     yield model, decoder_type
 
 

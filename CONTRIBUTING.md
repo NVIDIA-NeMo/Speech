@@ -86,7 +86,8 @@ graph or kernel test, or a test that runs a model on the GPU. `@pytest.mark.run_
 Tests that run the same CPU code in both modes must not be marked.
 
 ```
-pytest -m "gpu and not pleasefixme" path/to/relevant_tests   # what the GPU jobs run on a pull request
+pytest -m "gpu and not pleasefixme and not production_kernel" path/to/relevant_tests   # regular PR GPU job
+pytest -m "gpu and not pleasefixme" path/to/relevant_tests                             # Triton PR or nightly PR GPU job
 ```
 
 The scheduled nightly run executes the whole suite on GPU with `--check-gpu-markers`, which fails if a test without
@@ -94,9 +95,19 @@ the marker allocates CUDA memory. The audit sees only PyTorch's CUDA allocator, 
 Numba, DALI, or another library must be marked by hand. For a test parametrized over devices, mark only the CUDA case:
 `pytest.param("cuda", marks=pytest.mark.gpu)`.
 
+Mark slow GPU tests that compile production shapes and default Triton tiles with `@pytest.mark.production_kernel`
+alongside `@pytest.mark.gpu`. Keep small-shape kernel correctness tests unmarked so every pull request validates kernel
+logic in L0 GPU unit runs. Regular pull requests skip `@pytest.mark.production_kernel` tests; Triton-changing pull
+requests, scheduled nightly runs, and pull requests labeled `"Run e2e nightly"` execute them.
+
+Request the `fast_triton_tiles` fixture (`tests/conftest.py`) in integration tests that invoke Triton kernels without
+needing production tile ladders.
+
 ### Writing tests
 
 A bug fix comes with a test that fails without the fix, and a behavior change with tests for the new behavior and its edge cases.
+
+Changes confined to `.github/workflows/` do not require committed regression tests. Validate workflow syntax, run targeted command checks where practical, and record the results in the PR description. Missing committed tests alone is not a blocking finding for these changes.
 
 - Prioritize reusing existing tests to cover a bug fix. If only necessary, create new tests.
 - Put the test in the directory that mirrors the source (``tests/collections/<collection>/``), and do not repeat tests that another
@@ -106,7 +117,10 @@ A bug fix comes with a test that fails without the fix, and a behavior change wi
 - Build the object under test through its constructor (with a small stub for heavy dependencies) rather than with ``object.__new__`` and
   hand-set attributes, and make fakes behave like the real class, so that the test fails for the reason you test.
 - Name a test after the behavior it checks, not after the bug that was fixed, and keep PR numbers out of names and docstrings.
-- Use the shared fixtures (for example ``test_data_dir``) instead of building paths by hand.
+- Request the session fixture ``test_data_dir`` in any test or fixture that reads the shared test archive.
+  Pytest prepares the archive on first use. Collection and tests with synthetic inputs can run without it.
+  To use an existing ``tests/.data/test_data.tar.gz`` offline, pass ``--use_local_test_data``.
+  Mark tests that download pretrained models with ``@pytest.mark.with_downloads`` so pytest can skip them before setup.
 
 ## Running the Github CI
 
@@ -132,6 +146,15 @@ to ignore the lint errors by adding the "skip-linting" label to the PR.
 
 To run the nightly e2e test suite on a PR, add the "Run e2e nightly" label. Labels are read once by the `pre-flight` job at the start of each run, so the label must be present before CI starts. If CI is already running when you add the label, cancel the active workflow run and re-trigger by pushing a new commit.
 
+### Compiled dependencies in CI
+
+The default Linux x86-64 Speech image reuses wheels that uv built from source. Update dependencies and
+`uv.lock` as usual. An unrelated lockfile change can reuse the previous wheels. Changes to the CUDA base,
+native dependencies such as PyTorch, or the Docker build recipe start a new cache.
+
+PRs can restore the cache. Only successful container builds on pushes to `main` save it.
+Local builds keep the cache disabled by default.
+
 ## Whom should you ask for review:
 Please tag @nithinraok for NeMo core and ASR related PRs and @blisc for TTS related PRs.
 
@@ -146,7 +169,7 @@ Your  pull requests must pass all checks and peer-review before they can be merg
 4. **Reusable**: for every piece of code, think about how it can be reused in the future and make it easy to be reused.
 5. **Readable**: code should be easier to read.
 6. **Legal**: if you copy even one line of code from the Internet, make sure that the code allows the license that NeMo supports. Give credit and link back to the code.
-7. **Sensible**: code should make sense. If you think a piece of code might be confusing, write comments.
+7. **Sensible**: make the code clear first; comment only on intent or constraints that the code cannot show.
 
 ## Class naming conventions
 * No “I”, “Interface”, “NM” nor “NeMo” pre/postfixes anywhere
@@ -196,12 +219,27 @@ We use ``black`` and ``isort`` (see ``pyproject.toml``) as our style guide. Run 
     occur, or an option with one sensible value.
 19. YAML configs use ASCII only. A new option also goes into the structured config (dataclass) that its siblings are in.
 
+## Writing documentation, docstrings, and comments
+
+These rules apply to documentation, inline docstrings, and code comments; violations must be fixed before approval.
+
+- **Refine after drafting.** After the initial writing pass, analyze and refine the text to distill its absolute
+  essence; remove anything the reader does not need.
+- **Assume very limited context retention.** Make every line readable without remembering distant text or knowing
+  the author's setup; use explicit subjects and short, direct sentences.
+- **Lead with the key insight.** Start every paragraph with its essential information, ideally in a single sentence;
+  keep each following sentence only when it adds information necessary to understand or use that insight.
+- **Never include implementation details.** Describe user-visible contracts or intent, not implementation mechanics.
+- **Keep comments short.** Use detailed multi-line comments only to explain intent and add information that cannot
+  be learned by reading the code; never narrate what the code does.
+- **Reject experiment-specific context.** Accept only generally relevant information, not details tied to someone's
+  experiment, local environment, or one-off setup.
+
 ## Documentation, dependencies and compatibility
 
 1. Update the documentation in the same PR when you change a public API, a configuration option, a script or a workflow. After a rename or
    removal, search ``docs/``, ``examples/`` and the configs for the old name.
-2. Write documentation for readers: simple language, one consistent narrative, no list of what each commit did. Implementation details
-   belong in code comments, not in a README or a user guide. Put a fact that several pages need on one page and link to it.
+2. Keep one consistent narrative, not a list of what each commit did; put shared facts on one page and link to it.
 3. Examples and configs point to released models and public datasets. Do not mention internal datasets, internal paths or models that are
    not released yet.
 4. Released checkpoints and existing configurations keep their behavior: add new behavior as a new class or an opt-in option. When you
@@ -222,9 +260,7 @@ review service. Use `/review mode=strict` for an exhaustive, maximally strict
 review, or add `model=claude` to select a
 Claude reviewer instead of the default Codex reviewer. `/review help` lists
 all options. The retired `/claude review` and `/claude strict-review` commands
-only reply with migration instructions when posted as an exact command by an
-owner, member, or collaborator. Quoted mentions, other commenters, and bots
-do not trigger a notice. These commands never run or automatically request a review.
+do nothing.
 
 The repository policy lives in `.claude/skills/nemo-speech-pr-review/SKILL.md`. The review service
 must load this rubric from protected `main`, not the pull-request branch.

@@ -16,12 +16,13 @@
 import math
 import random
 from abc import ABC, abstractmethod
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Optional
 
 import torch
 
-from nemo.collections.asr.parts.packed_sequence import PackedEncoderActivations
+from nemo.collections.asr.parts.packed_sequence import PackedCapacity, PackedEncoderActivations
 from nemo.collections.asr.parts.preprocessing.features import FilterbankFeatures
 from nemo.collections.asr.parts.submodules.spectr_augment import SpecAugment, SpecCutout
 from nemo.collections.audio.parts.utils.transforms import MFCC
@@ -94,7 +95,9 @@ class AudioPreprocessor(NeuralModule, ABC):
         return processed_signal, processed_length
 
     @torch.no_grad()
-    def forward_packed(self, input_signal, length, input_signal_cu_seqlens) -> PackedEncoderActivations:
+    def forward_packed(
+        self, input_signal, length, input_signal_cu_seqlens, capacity: PackedCapacity | None = None
+    ) -> PackedEncoderActivations:
         """Preprocess concatenated waveforms into token-flat features.
 
         The packed frontend uses one vectorized guarded STFT and returns exactly
@@ -102,9 +105,12 @@ class AudioPreprocessor(NeuralModule, ABC):
         and checkpoint state remain unchanged.
 
         Args:
-            input_signal: Concatenated waveform samples with shape `(sum(length),)`.
+            input_signal: Concatenated waveform samples with shape `(sum(length),)`,
+                or a buffer of `capacity.samples` rows in capacity mode.
             length: Per-waveform sample counts with shape `(B,)`.
             input_signal_cu_seqlens: Cumulative sample offsets with shape `(B + 1,)`.
+            capacity: Capacity mode (see ``FilterbankFeatures.forward_packed``): fixed buffer sizes,
+                a bounded result, no host synchronization.
 
         Returns:
             Packed time-major features and their sequence metadata.
@@ -115,7 +121,9 @@ class AudioPreprocessor(NeuralModule, ABC):
                 "torch.float32. Packed preprocessing runs in float32 for numerical stability.",
                 mode=logging_mode.ONCE,
             )
-        processed = self.get_features_packed(input_signal.to(torch.float32), length, input_signal_cu_seqlens)
+        processed = self.get_features_packed(
+            input_signal.to(torch.float32), length, input_signal_cu_seqlens, capacity=capacity
+        )
         return processed.with_data(processed.data.to(self.dtype_sentinel_tensor.dtype))
 
     @abstractmethod
@@ -123,7 +131,9 @@ class AudioPreprocessor(NeuralModule, ABC):
         # Called by forward(). Subclasses should implement this.
         pass
 
-    def get_features_packed(self, input_signal, length, input_signal_cu_seqlens) -> PackedEncoderActivations:
+    def get_features_packed(
+        self, input_signal, length, input_signal_cu_seqlens, capacity: PackedCapacity | None = None
+    ) -> PackedEncoderActivations:
         raise NotImplementedError(f"{type(self).__name__} does not implement packed waveform preprocessing.")
 
 
@@ -151,7 +161,8 @@ class AudioToMelSpectrogramPreprocessor(AudioPreprocessor, Exportable):
             A normalization block is a module class, a `functools.partial`
             or a config section with `_target_` and `_partial_: true`;
             it is built with `num_features` and called as `block(features, lengths)` on [B, D, T] features,
-            and for the packed front end it also provides `forward_packed(frames)` on the valid frames [N, D].
+            and for the packed front end it also provides `forward_packed(frames)` on the valid frames [N, D],
+            in capacity mode `forward_packed(frames, valid)` with the mask of the valid rows.
             `MaskedBatchNorm1d` is such a block: batch normalization per channel / freq
             with the statistics of the batch's valid frames in training and with running statistics in evaluation.
             The preprocessor computes its features without gradients,
@@ -342,8 +353,10 @@ class AudioToMelSpectrogramPreprocessor(AudioPreprocessor, Exportable):
     def get_features(self, input_signal, length):
         return self.featurizer(input_signal, length)
 
-    def get_features_packed(self, input_signal, length, input_signal_cu_seqlens) -> PackedEncoderActivations:
-        return self.featurizer.forward_packed(input_signal, length, input_signal_cu_seqlens)
+    def get_features_packed(
+        self, input_signal, length, input_signal_cu_seqlens, capacity: PackedCapacity | None = None
+    ) -> PackedEncoderActivations:
+        return self.featurizer.forward_packed(input_signal, length, input_signal_cu_seqlens, capacity=capacity)
 
     @property
     def filter_banks(self):
@@ -508,6 +521,20 @@ class SpectrogramAugmentation(NeuralModule):
             Defaults to 25.
         use_numba_spec_augment: use numba code for Spectrogram augmentation
         use_vectorized_spec_augment: use vectorized code for Spectrogram augmentation
+        time_masks_per_frames (int): selects the length-following policy,
+            in which ``time_masks`` counts masks per this many frames and the number of masks is drawn per sequence;
+            see "Length-following SpecAugment" in the ASR configuration docs.
+            Defaults to None, the fixed mask counts.
+        min_freq_masks (int): smallest number of frequency masks per sequence, with the length-following policy.
+            Defaults to 0.
+        min_time_masks (int): smallest number of time masks per sequence, with the length-following policy.
+            Defaults to 0.
+        mask_schedule (list): stages of the length-following policy,
+            each a mapping with a ``step`` and the counts that change from that training step on
+            (``freq_masks``, ``time_masks``, ``min_freq_masks``, ``min_time_masks``);
+            before the first stage the arguments above apply.
+            Needs the training step, see ``set_num_updates``.
+            Defaults to None, no schedule.
 
     """
 
@@ -537,8 +564,18 @@ class SpectrogramAugmentation(NeuralModule):
         mask_value=0.0,
         use_vectorized_spec_augment: bool = True,
         use_numba_spec_augment: bool = False,
+        *,
+        time_masks_per_frames: int | None = None,
+        min_freq_masks: int = 0,
+        min_time_masks: int = 0,
+        mask_schedule: Sequence[Mapping[str, int]] | None = None,
     ):
         super().__init__()
+
+        if time_masks_per_frames is not None and use_numba_spec_augment:
+            raise ValueError(
+                "time_masks_per_frames is not implemented by the Numba kernel: unset use_numba_spec_augment"
+            )
 
         if rect_masks > 0:
             self.spec_cutout = SpecCutout(
@@ -550,7 +587,8 @@ class SpectrogramAugmentation(NeuralModule):
             # self.spec_cutout.to(self._device)
         else:
             self.spec_cutout = lambda input_spec: input_spec
-        if freq_masks + time_masks > 0:
+        length_following_options = (time_masks_per_frames is not None, min_freq_masks, min_time_masks, mask_schedule)
+        if freq_masks + time_masks > 0 or any(length_following_options):
             self.spec_augment = SpecAugment(
                 freq_masks=freq_masks,
                 time_masks=time_masks,
@@ -559,6 +597,10 @@ class SpectrogramAugmentation(NeuralModule):
                 rng=rng,
                 mask_value=mask_value,
                 use_vectorized_code=use_vectorized_spec_augment,
+                time_masks_per_frames=time_masks_per_frames,
+                min_freq_masks=min_freq_masks,
+                min_time_masks=min_time_masks,
+                mask_schedule=mask_schedule,
             )
         else:
             self.spec_augment = lambda input_spec, length: input_spec
@@ -605,6 +647,17 @@ class SpectrogramAugmentation(NeuralModule):
                     "This can change augmentation RNG, outputs and throughput, including for long recordings."
                 )
             self.spec_augment_numba = None
+
+    def set_num_updates(self, num_updates: int | torch.Tensor) -> None:
+        """Set the training step that ``mask_schedule`` selects its stage by.
+
+        Call it before every training step; a training forward with a ``mask_schedule`` raises if it never was.
+
+        Args:
+            num_updates: number of optimizer steps done so far, an integer or a scalar integer tensor.
+        """
+        if isinstance(self.spec_augment, SpecAugment):
+            self.spec_augment.set_num_updates(num_updates)
 
     @typecheck()
     def forward(self, input_spec, length):
@@ -864,6 +917,10 @@ class SpectrogramAugmentationConfig:
     rng: Optional[Any] = None  # random.Random() type
     use_numba_spec_augment: bool = False
     use_vectorized_spec_augment: bool = True
+    time_masks_per_frames: Optional[int] = None
+    min_freq_masks: int = 0
+    min_time_masks: int = 0
+    mask_schedule: Optional[Any] = None  # list of stages, see SpectrogramAugmentation
 
 
 @dataclass

@@ -135,6 +135,7 @@ class FullValidationStats:
     audio_placeholder_token_id: int | None = None
     audio_path_resolution_modes: tuple[str, ...] = ()
     completed_batches: int = 0
+    padding_batches: int = 0
     examples: int = 0
     conversations: int = 0
     audio_items: int = 0
@@ -157,7 +158,29 @@ class FullValidationStats:
     unavailable_bytes_batches: int = 0
     failures: list[dict] = field(default_factory=list)
 
-    def observe_batch(self, batch: dict, *, latency_ms: float) -> None:
+    def observe_batch(self, batch: dict | None, *, latency_ms: float) -> None:
+        """Record a validated batch or a confirmed empty slot on the final distributed step."""
+        if batch is None:
+            self.padding_batches += 1
+        else:
+            self._observe_payload(batch)
+        latency_ms = float(latency_ms)
+        if self.completed_batches == 0:
+            self.first_batch_latency_ms = latency_ms
+        else:
+            self.steady_batch_latencies_ms.append(latency_ms)
+        self.completed_batches += 1
+
+    def record_failure(self, *, step: int, error: Exception) -> None:
+        self.failures.append(
+            {
+                "step": int(step),
+                "stage": "materialize_or_measure",
+                "error_type": type(error).__name__,
+            }
+        )
+
+    def _observe_payload(self, batch):
         from nemo.collections.common.data.lhotse.text_adapters import AudioTurn
 
         conversations = list(batch["conversations"])
@@ -251,22 +274,6 @@ class FullValidationStats:
         else:
             self.measured_bytes_batches += 1
 
-        latency_ms = float(latency_ms)
-        if self.completed_batches == 0:
-            self.first_batch_latency_ms = latency_ms
-        else:
-            self.steady_batch_latencies_ms.append(latency_ms)
-        self.completed_batches += 1
-
-    def record_failure(self, *, step: int, error: Exception) -> None:
-        self.failures.append(
-            {
-                "step": int(step),
-                "stage": "materialize_or_measure",
-                "error_type": type(error).__name__,
-            }
-        )
-
     def _codec_summary(self) -> dict:
         if self.audio_items == 0:
             status = "not_applicable"
@@ -310,6 +317,7 @@ class FullValidationStats:
             "status": status,
             "requested_batches": self.requested_batches,
             "completed_batches": self.completed_batches,
+            "padding_batches": self.padding_batches,
             "counters": {
                 "examples": self.examples,
                 "conversations": self.conversations,

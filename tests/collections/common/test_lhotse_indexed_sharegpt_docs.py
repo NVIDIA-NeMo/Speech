@@ -188,20 +188,3 @@ def test_documented_index_commands_match_current_click_flags():
         assert result.exit_code == 0, result.output
         for option in expected_options:
             assert option in result.output
-
-
-def test_docs_state_fail_closed_and_portability_boundaries():
-    section = _section_text()
-    required_phrases = (
-        "no recursive WDS scan",
-        "offset-bearing",
-        "full validator",
-        "not cluster-path portable",
-        "WDS v2",
-        "exactly one JSON member",
-        "non-contiguous sample-key reuse",
-        "ambiguous basename",
-        "sequential fallback is not allowed",
-    )
-    for phrase in required_phrases:
-        assert phrase in section

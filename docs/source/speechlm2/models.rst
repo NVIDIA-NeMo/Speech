@@ -85,6 +85,10 @@ Key differences from SALM:
   ``SALM`` via ``model.encoder_chunk_size_seconds`` in ``salm.yaml`` (defaults to
   ``null`` there to preserve existing behavior).
 
+``SALMAutomodel`` logs ``loss`` as mean main-head cross-entropy over all
+supervised tokens across ranks and microbatches in an optimizer update.
+It excludes auxiliary losses and is zero for an empty update.
+
 CTC word timestamps
 ~~~~~~~~~~~~~~~~~~~
 
@@ -492,3 +496,13 @@ Model Configuration
 All models in this collection use a configuration-based approach, where a YAML configuration file specifies the model architecture, components, and training parameters. See the :doc:`configurations documentation <configs>` for details on these configuration files.
 
 For information about scaling and training these models at scale, see the :doc:`training and scaling documentation <training_and_scaling>`.
+
+Backbone configuration loading
+------------------------------
+
+The vLLM SpeechLM configuration loader defaults to ``trust_remote_code=False``
+when reading a backbone config. Set ``NEMO_TRUST_REMOTE_CODE=true`` in the launching
+environment to allow a vetted custom config. The opt-in is read from the process
+environment, not from the model configuration. Only ``true``, ``1``, ``yes``, ``y``
+or ``t`` enable it; an unset or empty value, or ``false``, ``0``, ``no``, ``n``, ``f``
+or ``none``, keeps it disabled; any other value raises an error.

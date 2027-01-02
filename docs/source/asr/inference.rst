@@ -24,17 +24,82 @@ Loading Checkpoints
     model = nemo_asr.models.ASRModel.from_pretrained("nvidia/parakeet-tdt-0.6b-v2")
 
 
-Exporting a Transformer Encoder to ONNX
----------------------------------------
+Exporting ASR models to ONNX
+----------------------------
 
-Export an offline Transformer encoder with NeMo's existing API:
+Install the optional export packages alongside your ASR installation with
+``pip install 'nemo_toolkit[asr,onnx]'``. In a source checkout, add ``--extra onnx``
+to your usual ``uv sync`` command. For numerical verification with ``check_trace=True``,
+install ``onnxruntime`` or ``onnxruntime-gpu``. Without a runtime, this option checks
+the ONNX graph structure only.
+
+NeMo uses the PyTorch Dynamo exporter with ONNX opset 18 by default.
+Set ``onnx_opset_version`` to request a specific version. If Dynamo produces a different
+opset, NeMo raises ``RuntimeError`` before saving the affected graph.
+Use a separate model instance for deployment because export prepares modules in place.
+
+.. note::
+
+    NeMo Speech has dropped TorchScript support. PyTorch 2.16 removed ``torch.jit.script``.
+    The export API no longer accepts ``.ts`` or ``.pt`` filenames.
+    To migrate, load the original NeMo checkpoint and export it to ONNX.
+    Training checkpoints are unaffected.
+
+    Dynamo exports submodules inline. Leave ``export_modules_as_functions`` set to ``False``.
+    For RNNT inference, replace the scripted loader with ``ONNXGreedyBatchedRNNTInfer``.
+    For speaker diarization, remove ``clustering.parameters.export_script_module``
+    or set it to ``False``.
+
+Standalone RNN-T and TDT components
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+For runtimes that load the encoder, LSTM prediction network and joiner separately,
+export each component from an evaluation-mode model.
+
+.. code-block:: python
+
+    model.eval()
+    model.encoder.export("encoder.onnx")
+    model.decoder.export("decoder.onnx")
+    model.joint.export("joiner.onnx")
+
+The decoder takes token IDs, token lengths and two separate LSTM state tensors (hidden and cell).
+Carry both returned states into the next decoding step. The joiner takes encoder and prediction
+features in batch, channel, time order. For TDT, the last dimension of the logits also includes
+the duration scores. Keep any external weights alongside the corresponding graph.
+
+
+Cache-aware streaming Conformer RNN-T
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Load a cache-aware RNN-T checkpoint and enable its streaming interface before export.
+
+.. code-block:: python
+
+    model.eval()
+    model.set_export_config({"cache_support": True})
+    paths, _ = model.export("streaming.onnx", check_trace=True)
+    encoder_path, decoder_joint_path = paths
+
+The encoder consumes preprocessed features, their valid lengths, and three batch-first cache inputs
+(``cache_last_channel``, ``cache_last_time``, ``cache_last_channel_len``). Initialize the caches to zero
+for a new stream. Pass the three corresponding cache outputs to the next chunk in the same order.
+Batch size and feature frame count can vary within the model's streaming constraints.
+The attention context and convolution kernel determine cache capacities.
+Keep each graph alongside its external ``.onnx.data`` weights, if present.
+The offline RNNT greedy example does not manage streaming caches.
+
+Offline Transformer encoder
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Export the encoder separately from the preprocessor and decoder.
 
 .. code-block:: python
 
     model.eval()
     encoder = model.encoder
     encoder.set_max_audio_length(5000)
-    encoder.export("encoder.onnx", onnx_opset_version=17)
+    encoder.export("encoder.onnx")
 
 Set the maximum length to cover the longest feature sequence you need; the exported positional cache cannot grow later.
 Batch size and sequence length may vary within that limit.
@@ -48,6 +113,8 @@ Check outputs, lengths and transcripts with your intended runtime and precision,
 
 Preprocessing, decoding, streaming caches and ``bypass_pre_encode`` are outside this interface.
 For RNNT/TDT, ``model.export("model.onnx")`` exports the encoder and combined prediction/joint network separately.
+Keep each exported ``.onnx`` file alongside its external ``.onnx.data`` weights, if present.
+The RNNT greedy loader expects the blank token last. TDT decoding also requires the duration outputs.
 
 
 Building a TensorRT Engine for a Transformer Encoder
@@ -201,17 +268,74 @@ For decoding customization (confidence, CUDA graphs, language models, word boost
         print(f"{start:0.2f} - {end:0.2f} : {word}")
 
 
+.. _asr-long-audio-inference:
+
 Long Audio Inference
 --------------------
 
 For audio longer than what fits in memory (especially with Conformer's quadratic attention):
+
+**Planned chunking (recommended):**
+
+.. code-block:: python
+
+    from nemo.collections.asr.parts.mixins.transcription import ChunkingConfig
+
+    outputs = model.transcribe(
+        ["recording.wav"],
+        batch_size=4,
+        timestamps=True,  # optional
+        chunking=ChunkingConfig(chunk_size=30.0, context_size=2.0),
+    )
+    print(outputs[0].text)
+
+From the command line:
+
+.. code-block:: bash
+
+    python examples/asr/transcribe_speech.py \
+        pretrained_name=nvidia/parakeet-tdt-0.6b-v2 \
+        audio_dir=/path/to/audio \
+        '+chunking={chunk_size:30.0,context_size:2.0}'
+
+Each recording is split into chunks of ``chunk_size`` seconds. Each chunk is transcribed with
+``context_size`` seconds of extra audio on each side; the context improves recognition near
+chunk edges, and its output is kept from one chunk only, so joins are not duplicated. Encoder
+memory depends on the chunk duration plus context and on the batch size, not on the recording
+length. CTC models keep each recording's owned output frames on the CPU until the recording is
+complete: frame labels by default, and full log probabilities when hypotheses, alignments,
+confidence or a fusion model are requested, so that storage grows with the recording length.
+The defaults (30 s and 2 s) suit Parakeet and Canary models.
+
+Planned chunking works with CTC, RNNT/TDT, hybrid and AED (Canary) models, and accepts files,
+manifests and waveforms at the model's sample rate. It is off unless ``chunking`` is set. With
+``override_config`` or ``transcribe_generator``, set ``config.chunking`` instead; as with the
+other arguments, ``override_config`` takes precedence over ``chunking=``.
+
+Limitations:
+
+* CTC results keep the usual CTC hypothesis fields, including confidence and alignments.
+  RNNT/TDT and AED results contain text and word/segment timestamps; token confidence,
+  alignments and AED cross-attention scores are not returned.
+* AED models transcribe only (no speech translation). Their timestamps require a CTC timestamp
+  model, as in ``canary-1b-v2``.
+* One best hypothesis per chunk. CTC supports ``greedy`` and ``greedy_batch`` without an n-gram LM.
+* These raise an error: RNNT/TDT models with an aggregate tokenizer, or with a character
+  vocabulary and TDT durations; ``decoding.restart_after_tokens``; augmentations; partial
+  hypotheses; external DataLoaders.
+* The encoder sees one chunk at a time, so results can differ from whole-recording inference.
+
+**Which method to use:** planned chunking for every model type. Local attention (below) is an
+alternative for Fast Conformer models; it keeps one encoder pass over the whole recording, so
+memory still grows with its length. Buffered inference scripts (below) are a streaming-style
+alternative.
 
 **Buffered / chunked inference:**
 
 Divide audio into overlapping chunks and merge outputs. Scripts are in
 `examples/asr/asr_chunked_inference <https://github.com/NVIDIA-NeMo/Speech/tree/main/examples/asr/asr_chunked_inference>`_.
 
-**Local attention (recommended for Fast Conformer):**
+**Local attention (alternative for Fast Conformer):**
 
 Switch to Longformer-style local+global attention for linear-cost inference on audio >1 hour:
 
@@ -303,6 +427,15 @@ See the `Streaming ASR Pipelines tutorial <https://github.com/NVIDIA-NeMo/Speech
 
 See :ref:`cache-aware streaming conformer` for model architecture details.
 
+.. note::
+
+   End-of-utterance models with ``<EOU>``/``<EOB>`` tokens (e.g. ``parakeet_realtime_eou_120m-v1``) and
+   ``decoding.restart_after_tokens`` are not supported by the streaming pipelines, which raise an error for them.
+   Such models stop emitting tokens after the first ``<EOU>`` unless decoding restarts after it. Use ``transcribe()``
+   with ``decoding.restart_after_tokens`` or
+   ``examples/asr/asr_cache_aware_streaming/speech_to_text_cache_aware_streaming_infer.py`` with
+   ``rnnt_decoding.restart_after_tokens='["<EOU>","<EOB>"]'`` instead (see ``examples/asr/asr_eou/README.md``).
+
 
 Prompt-conditioned Streaming (Multilingual)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -342,6 +475,12 @@ In Python, call ``set_inference_prompt`` once before decoding:
 
 See :ref:`RNN-T with Prompt Conditioning Configuration <RNNT-Prompt_model__Config>` for the
 full model config reference.
+
+The script also drives the :ref:`unified streaming and offline transducer <Unified-RNNT_model>`
+(:class:`~nemo.collections.asr.models.EncDecUnifiedRNNTBPEModel`); for it, ``target_lang`` must be a
+key of the model's ``language_dictionary``. See
+:ref:`Unified RNN-T Configuration <Unified-RNNT_model__Config>` for its offline and streaming
+inference views.
 
 
 Apple MPS Support

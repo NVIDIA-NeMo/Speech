@@ -462,7 +462,7 @@ and start a new training run with a fresh optimizer:
 
     import torch
 
-    checkpoint = torch.load('/path/to/checkpoint.ckpt', map_location='cpu', weights_only=False)
+    checkpoint = torch.load('/path/to/checkpoint.ckpt', map_location='cpu', weights_only=True)
     model.load_state_dict(checkpoint['state_dict'])
     trainer.fit(model)
 

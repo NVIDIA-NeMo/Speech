@@ -13,6 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import gc
+import weakref
+
 import pytest
 import torch
 
@@ -110,6 +113,85 @@ class TestStreamingEncoderCudaGraphsGPU:
 
         assert num_graphs >= 1, "no CUDA graph was captured"
         assert_stream_outputs_equal(reference, graphed)
+
+    @pytest.mark.unit
+    def test_moved_weights_are_captured_again(self):
+        """Replays must not read the weights from the memory they had before the encoder was moved."""
+        device = "cuda"
+        encoder = make_encoder(device)
+        chunks = steady_chunks(encoder, 2, num_steps=8, device=device)
+        reference = run_stream(encoder, chunks, 2, device)
+
+        helper = encoder.set_streaming_cuda_graphs(enabled=True, warmup_steps=2)
+        try:
+            run_stream(encoder, chunks, 2, device)
+            assert len(helper._graphs) >= 1
+            old_weights = [param.data for param in encoder.parameters()]
+            encoder.cpu().cuda()
+            for weight in old_weights:
+                weight.zero_()
+            graphed = run_stream(encoder, chunks, 2, device)
+            assert len(helper._graphs) >= 1
+        finally:
+            encoder.set_streaming_cuda_graphs(enabled=False)
+        assert_stream_outputs_equal(reference, graphed)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("change", ["all_weights", "running_mean", "layout", "positional_encoding"])
+    def test_replaced_weights_and_buffers_are_captured_again(self, change):
+        """Replays must use the current parameters and buffers, also when only one of them was replaced."""
+        device = "cuda"
+        encoder = make_encoder(device)
+        chunks = steady_chunks(encoder, 2, num_steps=8, device=device)
+        helper = encoder.set_streaming_cuda_graphs(enabled=True, warmup_steps=2)
+        try:
+            before = run_stream(encoder, chunks, 2, device)
+            graphs = [captured.graph for captured in helper._graphs.values()]
+            assert graphs
+            run_stream(encoder, chunks, 2, device)
+            # an unchanged encoder must not be captured again
+            assert [captured.graph for captured in helper._graphs.values()] == graphs
+
+            old_buffer = encoder.pos_enc.pe
+            if change == "all_weights":
+                state = {k: v * 1.5 if v.is_floating_point() else v for k, v in encoder.state_dict().items()}
+                encoder.load_state_dict(state, assign=True)
+            elif change == "running_mean":
+                name = "layers.0.conv.batch_norm.running_mean"
+                encoder.load_state_dict({name: encoder.state_dict()[name] + 1.0}, strict=False, assign=True)
+            elif change == "layout":
+                name = "layers.0.self_attn.linear_q.weight"
+                encoder.load_state_dict({name: encoder.state_dict()[name].T}, strict=False, assign=True)
+            else:
+                encoder.pos_enc.extend_pe(2 * old_buffer.size(1), old_buffer.device, old_buffer.dtype)
+                assert encoder.pos_enc.pe is not old_buffer
+                old_buffer.zero_()  # as another allocation could do
+            graphed = run_stream(encoder, chunks, 2, device)
+            assert helper._graphs
+            assert not set(graphs) & {captured.graph for captured in helper._graphs.values()}
+        finally:
+            encoder.set_streaming_cuda_graphs(enabled=False)
+        reference = run_stream(encoder, chunks, 2, device)
+        # a longer positional encoding must not change the output, other changes must
+        assert torch.allclose(reference[-2][0], before[-2][0], atol=1e-4) == (change == "positional_encoding")
+        assert_stream_outputs_equal(reference, graphed)
+
+    @pytest.mark.unit
+    def test_reset_releases_replaced_weights(self):
+        """The helper must not keep the old weights in memory."""
+        device = "cuda"
+        encoder = make_encoder(device)
+        helper = encoder.set_streaming_cuda_graphs(enabled=True, warmup_steps=1)
+        try:
+            run_stream(encoder, steady_chunks(encoder, 2, num_steps=4, device=device), 2, device)
+            assert helper._graphs
+            old_weights = [weakref.ref(param) for param in encoder.parameters()]
+            encoder.load_state_dict({k: v.clone() for k, v in encoder.state_dict().items()}, assign=True)
+            helper.reset_cuda_graphs_state()
+            gc.collect()
+            assert not any(weight() is not None for weight in old_weights)
+        finally:
+            encoder.set_streaming_cuda_graphs(enabled=False)
 
     @pytest.mark.unit
     def test_input_and_output_cache_buffers_are_distinct(self):

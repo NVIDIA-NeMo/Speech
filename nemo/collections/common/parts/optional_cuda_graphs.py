@@ -16,7 +16,8 @@
 import abc
 import contextlib
 import math
-from typing import Any, Callable, Optional
+from itertools import chain
+from typing import Any, Callable, Iterator, Optional
 
 import torch
 import torch.nn as nn
@@ -94,6 +95,61 @@ class WithOptionalCudaGraphs(abc.ABC):
     def maybe_enable_cuda_graphs(self) -> bool:
         """Enable CUDA graphs if all conditions met, return True if state changed"""
         raise NotImplementedError
+
+
+def _iterate_modules(*modules: nn.Module) -> Iterator[nn.Module]:
+    """Iterate over ``modules`` and all their submodules; faster than ``nn.Module.modules()``, which builds names."""
+    stack = list(modules)
+    while stack:
+        module = stack.pop()
+        if module is not None:
+            yield module
+            stack.extend(module._modules.values())
+
+
+def get_weights_layout(*modules: nn.Module) -> tuple:
+    """
+    Return the address, strides and dtype of each current parameter and buffer, also nonpersistent, of ``modules``.
+
+    A captured CUDA graph reads the memory that the weights and buffers used at capture time, so it must be captured
+    again when the layout changes. New values in the same memory do not change the layout: replays read them.
+    Nothing is read from the GPU, and no reference to the tensors is kept.
+    """
+    layout = []
+    # plain loops: streaming encoders call this on every step
+    for module in _iterate_modules(*modules):
+        for tensors in (module._parameters, module._buffers):
+            for tensor in tensors.values():
+                if tensor is not None:
+                    layout.append((tensor.data_ptr(), tensor.stride(), tensor.dtype))
+    return tuple(layout)
+
+
+def _count_weights_load(module: nn.Module, incompatible_keys) -> None:
+    """``load_state_dict`` post-hook, see ``get_weights_fingerprint``."""
+    module._num_weights_loads = getattr(module, "_num_weights_loads", 0) + 1
+
+
+def get_weights_fingerprint(*modules: nn.Module) -> tuple:
+    """
+    Return a value that changes when the weights of ``modules`` are moved, converted, loaded or modified in place.
+
+    Use it instead of ``get_weights_layout`` when an output computed from the weights is kept between calls.
+    Version counters alone can miss ``load_state_dict()``: inference tensors have none, and with ``assign=True`` a new
+    parameter can have the version of the old one. So the first call adds a hook that counts the loads to each module.
+    Changes made in place through ``param.data``, or to inference tensors without ``load_state_dict()``, are not seen.
+    """
+    num_loads, versions = [], []
+    for module in _iterate_modules(*modules):
+        # script modules do not support this hook
+        is_script = isinstance(module, torch.jit.ScriptModule)
+        if not is_script and _count_weights_load not in module._load_state_dict_post_hooks.values():
+            module.register_load_state_dict_post_hook(_count_weights_load)
+        num_loads.append(getattr(module, "_num_weights_loads", 0))
+        for tensor in chain(module._parameters.values(), module._buffers.values()):
+            if tensor is not None:
+                versions.append(None if tensor.is_inference() else tensor._version)
+    return get_weights_layout(*modules), tuple(num_loads), tuple(versions)
 
 
 def capture_cuda_graph(fn: Callable[[], Any], pool=None) -> tuple[torch.cuda.CUDAGraph, Any]:

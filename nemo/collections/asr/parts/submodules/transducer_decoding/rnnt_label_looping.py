@@ -31,6 +31,7 @@ from nemo.collections.asr.parts.submodules.transducer_decoding.label_looping_bas
     SeparateGraphsLabelLooping,
 )
 from nemo.collections.asr.parts.utils.asr_confidence_utils import ConfidenceMethodMixin
+from nemo.collections.common.parts.optional_cuda_graphs import get_weights_fingerprint
 from nemo.core.utils.cuda_python_utils import (
     CUDA_GRAPH_COMPILE_ERROR_TYPES,
     create_conditional_node_mempool,
@@ -279,6 +280,7 @@ class GreedyBatchedRNNTLabelLoopingComputer(GreedyBatchedLabelLoopingComputerBas
         self.full_graph = None
         self.full_graph_mempool = None
         self.separate_graphs = None
+        self.captured_weights_fingerprint = None
 
         self.cuda_graphs_mode = None
         self.cuda_graphs_allow_fallback = True
@@ -749,10 +751,16 @@ class GreedyBatchedRNNTLabelLoopingComputer(GreedyBatchedLabelLoopingComputerBas
             encoder_output = encoder_output.to(float_dtype)
 
         # init or reinit graph
-        if self.state is None or self.state.need_reinit(encoder_output):
+        weights_fingerprint = get_weights_fingerprint(self.decoder, self.joint)
+        if (
+            self.state is None
+            or self.state.need_reinit(encoder_output)
+            or self.captured_weights_fingerprint != weights_fingerprint
+        ):
             # Collecting an unreachable graph or conditional-node pool can invalidate an active capture.
             with disable_gc():
                 self._graph_reinitialize(encoder_output)
+            self.captured_weights_fingerprint = weights_fingerprint
 
         # copy (projected) encoder output and lengths
         self.state.encoder_output_projected[:current_batch_size, :current_max_time, ...].copy_(encoder_output)

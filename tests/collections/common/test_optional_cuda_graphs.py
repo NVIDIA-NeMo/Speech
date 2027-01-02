@@ -12,11 +12,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import copy
 from types import SimpleNamespace
 
+import torch
 import torch.nn as nn
 
-from nemo.collections.common.parts.optional_cuda_graphs import WithOptionalCudaGraphs
+from nemo.collections.common.parts.optional_cuda_graphs import WithOptionalCudaGraphs, get_weights_fingerprint
 
 
 class MockClassWithCudaGraphs(WithOptionalCudaGraphs):
@@ -74,3 +76,34 @@ class TestWithOptionalCudaGraphs:
             module_with_graphs_by_path, attribute_path="decoding.decoding"
         )
         assert module_with_graphs_by_path.decoding.decoding.cuda_graphs_used
+
+
+def test_weights_fingerprint_follows_weights():
+    module = nn.Sequential(nn.Linear(2, 2), nn.BatchNorm1d(2)).eval()
+    fingerprints = [get_weights_fingerprint(module)]
+
+    module(torch.ones(1, 2))
+    module.to("cpu")
+    assert get_weights_fingerprint(module) == fingerprints[0]
+
+    module.load_state_dict(module.state_dict())
+    fingerprints.append(get_weights_fingerprint(module))
+    module[0].weight.data = module[0].weight.data.clone()
+    fingerprints.append(get_weights_fingerprint(module))
+    module[0].weight.data = module[0].weight.data.T
+    fingerprints.append(get_weights_fingerprint(module))
+    with torch.inference_mode():
+        module.half()
+        fingerprints.append(get_weights_fingerprint(module))
+        module.load_state_dict({k: v.clone() for k, v in module.state_dict().items()})  # no version counter
+    fingerprints.append(get_weights_fingerprint(module))
+
+    module = copy.deepcopy(nn.Sequential(nn.Linear(2, 2)))
+    for _ in range(2):  # the second time, the version counters are the same before and after
+        module[0].load_state_dict(module[0].state_dict(), assign=True)
+        fingerprints.append(get_weights_fingerprint(module))
+    module = copy.deepcopy(module)
+    fingerprints.append(get_weights_fingerprint(module))
+    module.load_state_dict(module.state_dict())
+    fingerprints.append(get_weights_fingerprint(module))
+    assert len(set(fingerprints)) == len(fingerprints)

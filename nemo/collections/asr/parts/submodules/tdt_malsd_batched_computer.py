@@ -35,7 +35,7 @@ from nemo.collections.asr.parts.utils.batched_beam_decoding_utils import (
     PruningMode,
     seed_batched_hyps_from_state,
 )
-from nemo.collections.common.parts.optional_cuda_graphs import WithOptionalCudaGraphs
+from nemo.collections.common.parts.optional_cuda_graphs import WithOptionalCudaGraphs, get_weights_fingerprint
 from nemo.core.utils.cuda_python_utils import (
     NeMoCUDAPythonException,
     check_cuda_python_cuda_graphs_conditional_nodes_supported,
@@ -48,6 +48,7 @@ from nemo.core.utils.cuda_python_utils import (
 from nemo.core.utils.optional_libs import CUDA_PYTHON_AVAILABLE, cuda_python_required
 from nemo.utils import logging
 from nemo.utils.enum import PrettyStrEnum
+from nemo.utils.gc_utils import disable_gc
 
 if CUDA_PYTHON_AVAILABLE:
     from cuda.bindings import runtime as cudart
@@ -322,6 +323,7 @@ class ModifiedALSDBatchedTDTComputer(WithOptionalCudaGraphs, ConfidenceMethodMix
         self.full_graph = None
         self.full_graph_mempool = None
         self.separate_graphs = None
+        self.captured_weights_fingerprint = None
 
         self.cuda_graphs_mode = None
         self.cuda_graphs_allow_fallback = True
@@ -953,8 +955,16 @@ class ModifiedALSDBatchedTDTComputer(WithOptionalCudaGraphs, ConfidenceMethodMix
             encoder_output = encoder_output.to(torch.get_autocast_gpu_dtype())
 
         # init or reinit graph
-        if self.state is None or self.state.need_reinit(encoder_output):
-            self._graph_reinitialize(encoder_output, encoder_output_length)
+        weights_fingerprint = get_weights_fingerprint(self.decoder, self.joint)
+        if (
+            self.state is None
+            or self.state.need_reinit(encoder_output)
+            or self.captured_weights_fingerprint != weights_fingerprint
+        ):
+            # Collecting an unreachable graph or conditional-node pool can invalidate an active capture.
+            with disable_gc():
+                self._graph_reinitialize(encoder_output, encoder_output_length)
+            self.captured_weights_fingerprint = weights_fingerprint
 
         # Copy biasing model IDs before per-chunk init (continuation needs them for fusion score refresh).
         if self.per_stream_biasing_enabled:

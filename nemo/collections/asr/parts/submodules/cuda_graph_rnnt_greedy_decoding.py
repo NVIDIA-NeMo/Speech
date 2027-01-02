@@ -20,6 +20,7 @@ import numpy as np
 import torch
 
 from nemo.collections.asr.parts.utils import rnnt_utils
+from nemo.collections.common.parts.optional_cuda_graphs import get_weights_fingerprint
 from nemo.core.utils.cuda_python_utils import (
     check_cuda_python_cuda_graphs_conditional_nodes_supported,
     create_conditional_node_mempool,
@@ -29,6 +30,7 @@ from nemo.core.utils.cuda_python_utils import (
     with_conditional_node,
 )
 from nemo.core.utils.optional_libs import CUDA_PYTHON_AVAILABLE, cuda_python_required
+from nemo.utils.gc_utils import disable_gc
 
 if CUDA_PYTHON_AVAILABLE:
     from cuda.bindings import runtime as cudart
@@ -111,6 +113,8 @@ class RNNTGreedyDecodeCudaGraph:
         self.labels_cpu = None
         self.graph = None
         self.graph_mempool = None
+
+        self.captured_weights_fingerprint = None
 
         self.first_call = True
 
@@ -333,7 +337,13 @@ class RNNTGreedyDecodeCudaGraph:
         if torch.is_autocast_enabled():
             x = x.to(torch.get_autocast_gpu_dtype())
 
-        if max_time > self.max_time or batch_size > self.batch_size or self.device != x.device:
+        weights_fingerprint = get_weights_fingerprint(self.caller.decoder, self.caller.joint)
+        if (
+            max_time > self.max_time
+            or batch_size > self.batch_size
+            or self.device != x.device
+            or self.captured_weights_fingerprint != weights_fingerprint
+        ):
             # In the first two cases, we need to recreate the cuda
             # graph to handle larger tensor sizes. In the third case,
             # we need to recreate the graph, as well as all tensors,
@@ -341,10 +351,14 @@ class RNNTGreedyDecodeCudaGraph:
             # GPU. Therefore, in the third case, we unconditionally
             # set self.first_call to True to make sure that all
             # possibly blocking initializers are initialized properly
-            # again on the new device.
+            # again on the new device. In the last case, the graph
+            # reads the weights from addresses that are not valid anymore.
             if self.device != x.device:
                 self.first_call = True
-            self._reinitialize(max_time, batch_size, x, out_len)
+            # Collecting an unreachable graph or conditional-node pool can invalidate an active capture.
+            with disable_gc():
+                self._reinitialize(max_time, batch_size, x, out_len)
+            self.captured_weights_fingerprint = weights_fingerprint
 
         self.encoder_output[: x.shape[0], : x.shape[1], ...].copy_(x)
         self.encoder_output_length[: out_len.shape[0]].copy_(out_len)

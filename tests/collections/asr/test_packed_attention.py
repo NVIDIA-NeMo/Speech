@@ -429,6 +429,40 @@ class TestPackedAttentionKeyWindow:
         torch.testing.assert_close(out, packed_attention(q, k, v, inside, rel_pos_bias=bias))
 
     @pytest.mark.unit
+    def test_key_window_max_reach_and_fake_tensor_table_len(self):
+        """key_window_max_reach sizes rel_pos_table_len without reading bounds, and FakeTensors do not sync."""
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        from nemo.collections.asr.parts.packed_sequence import PackedEncoderActivations
+
+        packed = pack_encoder_output(torch.zeros(3, 300, 1), torch.tensor([300, 0, 3]))
+        positions = torch.arange(300)
+        ctx = PackedAttentionContext(packed, key_window=(positions - 64, positions + 15), key_window_max_reach=64)
+        assert ctx.rel_pos_table_len == 128
+        ctx_wide = PackedAttentionContext(
+            packed, key_window=(positions - 200, positions + 2), key_window_max_reach=200
+        )
+        assert ctx_wide.rel_pos_table_len == 256
+        with pytest.raises(TypeError, match="key_window_max_reach"):
+            PackedAttentionContext(packed, key_window=(positions - 1, positions + 1), key_window_max_reach=True)
+        with pytest.raises(ValueError, match="key_window_max_reach"):
+            PackedAttentionContext(packed, key_window=(positions - 1, positions + 1), key_window_max_reach=-1)
+        with FakeTensorMode():
+            fake_data = torch.zeros(303, 1)
+            fake_lens = torch.tensor([300, 0, 3])
+            fake_cu = torch.tensor([0, 300, 300, 303], dtype=torch.int32)
+            fake_packed = PackedEncoderActivations.from_validated(
+                fake_data, fake_lens, fake_cu, max_seqlen=300, bounded=True
+            )
+            fake_pos = torch.arange(300)
+            fake_ctx_explicit = PackedAttentionContext(
+                fake_packed, key_window=(fake_pos - 64, fake_pos + 15), key_window_max_reach=64
+            )
+            assert fake_ctx_explicit.rel_pos_table_len == 128
+            fake_ctx_fallback = PackedAttentionContext(fake_packed, key_window=(fake_pos - 64, fake_pos + 15))
+            assert fake_ctx_fallback.rel_pos_table_len == fake_ctx_fallback.rel_pos_max_seqlen == 512
+
+    @pytest.mark.unit
     @pytest.mark.gpu
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
     def test_rel_pos_table_len_reads_bounds_on_the_device(self):

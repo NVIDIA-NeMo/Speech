@@ -1759,16 +1759,21 @@ class StreamingTransformerEncoder(LanguageConditioningMixin, TransformerEncoder,
             left, right = self._att_context_size_override
         else:
             left, right = self._sample_att_context_size()
-        positions = torch.arange(packed.max_seqlen)
+        positions = torch.arange(packed.max_seqlen, device=packed.data.device)
+        max_reach = None
         if self.att_context_style == "chunked_limited" and right >= 0:
             chunk = right + 1
             chunk_start = positions // chunk * chunk
             key_window = (None if left < 0 else chunk_start - left // chunk * chunk, chunk_start + right)
+            if left >= 0:
+                max_reach = max(left // chunk * chunk + chunk - 1, right)
         elif left < 0 and right < 0:
             key_window = None
         else:
             key_window = (positions - left if left >= 0 else None, positions + right if right >= 0 else None)
-        return PackedAttentionContext(packed, key_window=key_window)
+            if left >= 0 and right >= 0:
+                max_reach = max(left, right)
+        return PackedAttentionContext(packed, key_window=key_window, key_window_max_reach=max_reach)
 
     # ------------------------------------------------------------------ #
     # Cache-aware streaming interface (StreamingEncoder)

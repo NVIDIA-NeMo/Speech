@@ -23,6 +23,7 @@ import torch
 import torch._dynamo
 import torch.nn.functional as F
 from torch import Tensor
+from torch._subclasses.fake_tensor import is_fake
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.nn.attention.flex_attention import BlockMask, flex_attention
 
@@ -101,6 +102,9 @@ class PackedAttentionContext:
         key_window_per_token: whether the ``key_window`` bounds are given per token, shape ``(T_total,)``,
             still as positions inside the utterance,
             for a window that differs between utterances, such as one that depends on the utterance length.
+        key_window_max_reach: optional upper bound on ``max(|q - k|)`` across the window as a Python int;
+            lets ``rel_pos_table_len`` size the relative-position table without reading the bound tensors
+            (required when tracing under ``torch.compile`` or direct ``aot_function``).
         causal: whether every token attends only to keys at or before its own position, inside the key window.
         rel_pos_kernel: whether relative-position attention runs the Triton kernel where it can (the default),
             or FlexAttention on CUDA whatever the dtype, the backend before the kernel,
@@ -115,6 +119,7 @@ class PackedAttentionContext:
         *,
         key_window: tuple[Tensor | None, Tensor | None] | None = None,
         key_window_per_token: bool = False,
+        key_window_max_reach: int | None = None,
         causal: bool = False,
         rel_pos_kernel: bool = True,
     ):
@@ -133,6 +138,13 @@ class PackedAttentionContext:
         self.padded_max_seqlen = _padded_size(self.max_seqlen, LENGTH_PADDING)
         if key_window_per_token and key_window is None:
             raise ValueError("key_window_per_token describes the key_window bounds, so it needs a key_window.")
+        if key_window_max_reach is not None:
+            if isinstance(key_window_max_reach, bool) or not isinstance(key_window_max_reach, int):
+                raise TypeError(
+                    f"key_window_max_reach must be a non-negative int, got {type(key_window_max_reach).__name__}."
+                )
+            if key_window_max_reach < 0:
+                raise ValueError(f"key_window_max_reach must be non-negative, got {key_window_max_reach}.")
         if key_window is not None:
             first_key, last_key = key_window
             if key_window_per_token:
@@ -179,6 +191,7 @@ class PackedAttentionContext:
         self._sequence_slices = None
         self._seq_lens = None
         self._key_spans = None
+        self._key_window_max_reach = key_window_max_reach
         self._rel_pos_table_len = None
         self._efficient_self_meta = None
 
@@ -259,13 +272,20 @@ class PackedAttentionContext:
             table_len = self.rel_pos_max_seqlen
             # a bounded batch may have rows but a length bound of zero, and then the bounds have no entry
             if self.key_window_is_bounded and self.total_tokens > 0 and self.max_seqlen > 0:
-                first_key, last_key = self.key_window
-                if self.key_window_per_token:
-                    positions = self.position_ids.to(first_key.device)
+                if self._key_window_max_reach is not None:
+                    table_len = min(table_len, _padded_size(self._key_window_max_reach + 1, LENGTH_PADDING))
                 else:
-                    positions = torch.arange(self.max_seqlen, device=first_key.device)
-                reach = torch.maximum((positions - first_key).max(), (last_key.to(first_key.device) - positions).max())
-                table_len = min(table_len, _padded_size(int(reach.clamp(min=0)) + 1, LENGTH_PADDING))
+                    first_key, last_key = self.key_window
+                    # reading FakeTensors raises DataDependentOutputException during tracing; keep rel_pos_max_seqlen
+                    if not (torch.compiler.is_compiling() or is_fake(first_key) or is_fake(last_key)):
+                        if self.key_window_per_token:
+                            positions = self.position_ids.to(first_key.device)
+                        else:
+                            positions = torch.arange(self.max_seqlen, device=first_key.device)
+                        reach = torch.maximum(
+                            (positions - first_key).max(), (last_key.to(first_key.device) - positions).max()
+                        )
+                        table_len = min(table_len, _padded_size(int(reach.clamp(min=0)) + 1, LENGTH_PADDING))
             self._rel_pos_table_len = table_len
         return self._rel_pos_table_len
 
@@ -955,13 +975,15 @@ def _flex_packed_attention(
     def pad_tokens(tensor: Tensor) -> Tensor:
         return torch.nn.functional.pad(tensor, (0, width_pad, 0, 0, 0, tail)) if tail or width_pad else tensor
 
+    is_traced = torch.compiler.is_compiling() or is_fake(q)
     score_mod = None
     if rel_pos_bias is not None:
         bias = rel_pos_bias
         rows = context.bias_rows()
-        # the bias keeps its token axis (no padded copy), which the static compile would otherwise
-        # specialize on, one kernel per distinct token total of a run; the mark keeps that axis symbolic
-        torch._dynamo.maybe_mark_dynamic(bias, 0)
+        if not is_traced:
+            # the bias keeps its token axis (no padded copy), which the static compile would otherwise
+            # specialize on, one kernel per distinct token total of a run; the mark keeps that axis symbolic
+            torch._dynamo.maybe_mark_dynamic(bias, 0)
         # the bias covers the relative positions (W - 1) / 2 down to -(W - 1) / 2;
         # indices outside an utterance are masked, so clamping only keeps the gather in bounds,
         # and the rows map the padded token axis onto the bias, which is not padded
@@ -972,9 +994,9 @@ def _flex_packed_attention(
             rel = (center - q_idx + kv_idx).clamp(0, last_index)
             return score + bias[rows[q_idx], h, rel] * scale
 
-    compiled = _compiled_flex_attention()
-    with _recompile_limit_patch():
-        out = compiled(
+    if is_traced:
+        # An outer torch.compile or direct AOT trace captures flex_attention itself.
+        out = flex_attention(
             pad_tokens(q).transpose(0, 1).unsqueeze(0),
             pad_tokens(k).transpose(0, 1).unsqueeze(0),
             pad_tokens(v).transpose(0, 1).unsqueeze(0),
@@ -982,6 +1004,17 @@ def _flex_packed_attention(
             block_mask=context.block_mask(),
             scale=scale,
         )
+    else:
+        compiled = _compiled_flex_attention()
+        with _recompile_limit_patch():
+            out = compiled(
+                pad_tokens(q).transpose(0, 1).unsqueeze(0),
+                pad_tokens(k).transpose(0, 1).unsqueeze(0),
+                pad_tokens(v).transpose(0, 1).unsqueeze(0),
+                score_mod=score_mod,
+                block_mask=context.block_mask(),
+                scale=scale,
+            )
     return out.squeeze(0).transpose(0, 1)[:total_tokens, :, :head_dim]
 
 

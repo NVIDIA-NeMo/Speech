@@ -1433,3 +1433,106 @@ def test_sequence_packed_rope_follows_a_move_of_parameters_and_buffers_alone():
     assert rope.cos.shape == reference.layers[0].attn.rope.cos.shape
     assert not any(name.endswith(('.cos', '.sin')) for name, _ in encoder.named_buffers())
     torch.testing.assert_close(packed.data, expected.data)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="FlexAttention backward requires CUDA")
+@pytest.mark.gpu
+@pytest.mark.parametrize("mode", ["chunked_limited", "causal_tail"])
+def test_sequence_packed_direct_aot_function_with_flex_attention(mode):
+    """Limited-context packed attention traces and compiles under direct aot_function without Dynamo."""
+    from functorch.compile import aot_function
+    from torch._functorch.partitioners import min_cut_rematerialization_partition
+    from torch._guards import detect_fake_mode
+    from torch._inductor import config as inductor_config
+    from torch._inductor.compile_fx import compile_fx_inner
+    from torch._inductor.decomposition import select_decomp_table
+    from torch._inductor.fx_passes.joint_graph import joint_graph_passes
+    from torch._inductor.virtualized import V
+
+    torch.manual_seed(0)
+    if mode == "chunked_limited":
+        encoder = StreamingTransformerEncoder(
+            feat_in=32,
+            d_model=32,
+            drop_rate=0.0,
+            n_heads=2,
+            n_layers=2,
+            self_attention_model="rel_pos",
+            att_context_style="chunked_limited",
+            att_context_size=[8, 3],
+            sync_max_audio_length=False,
+        ).cuda()
+    else:
+        encoder = TransformerEncoder(
+            feat_in=32,
+            d_model=32,
+            drop_rate=0.0,
+            n_heads=2,
+            n_layers=2,
+            self_attention_model="rel_pos",
+            causal_tail_len=4,
+            causal_tail_block_size=2,
+            sync_max_audio_length=False,
+        ).cuda()
+    lengths = torch.tensor([16, 10], device="cuda", dtype=torch.int64)
+    cu_seqlens = torch.tensor([0, 16, 26], device="cuda", dtype=torch.int32)
+    x = torch.randn(26, 32, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        eager_packed = PackedEncoderActivations.from_validated(x, lengths, cu_seqlens, max_seqlen=16, bounded=True)
+        eager_out = encoder.forward_sequence_packed(eager_packed, None, bypass_pre_encode=True).data
+    eager_loss = eager_out.float().pow(2).mean()
+    (eager_gx,) = torch.autograd.grad(eager_loss, (x,))
+
+    saved_p = [(m, k, v) for m in encoder.modules() for k, v in list(m._parameters.items()) if v is not None]
+    saved_b = [(m, k, v) for m in encoder.modules() for k, v in list(m._buffers.items()) if v is not None]
+    extra = [
+        (m, k, v)
+        for m in encoder.modules()
+        for k, v in list(m.__dict__.items())
+        if isinstance(v, torch.Tensor) and k not in m._parameters and k not in m._buffers
+    ]
+    n_p, n_b = len(saved_p), len(saved_b)
+
+    def fwd(*args):
+        x_in, cu_in, lens_in = args[:3]
+        p_in = args[3 : 3 + n_p]
+        b_in = args[3 + n_p : 3 + n_p + n_b]
+        e_in = args[3 + n_p + n_b :]
+        try:
+            for (m, k, _), t in zip(saved_p, p_in):
+                m._parameters[k] = t
+            for (m, k, _), t in zip(saved_b, b_in):
+                m._buffers[k] = t
+            for (m, k, _), t in zip(extra, e_in):
+                m.__dict__[k] = t
+            packed = PackedEncoderActivations.from_validated(x_in, lens_in, cu_in, max_seqlen=16, bounded=True)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                return encoder.forward_sequence_packed(packed, None, bypass_pre_encode=True).data
+        finally:
+            for m, k, v in saved_p:
+                m._parameters[k] = v
+            for m, k, v in saved_b:
+                m._buffers[k] = v
+            for m, k, v in extra:
+                m.__dict__[k] = v
+
+    def partition_fn(gm, joint_inputs, **kwargs):
+        with V.set_fake_mode(detect_fake_mode(joint_inputs)):
+            joint_graph_passes(gm)
+        return min_cut_rematerialization_partition(gm, joint_inputs, **kwargs)
+
+    all_in = (x, cu_seqlens, lengths) + tuple(v for _, _, v in saved_p + saved_b + extra)
+    with inductor_config.patch(comprehensive_padding=False, shape_padding=False):
+        compiled = aot_function(
+            fwd,
+            fw_compiler=compile_fx_inner,
+            bw_compiler=compile_fx_inner,
+            partition_fn=partition_fn,
+            decompositions=select_decomp_table(),
+            num_params_buffers=len(saved_p) + len(saved_b) + len(extra),
+        )
+        aot_out = compiled(*all_in)
+        (aot_gx,) = torch.autograd.grad(aot_out.float().pow(2).mean(), (x,))
+    torch.testing.assert_close(aot_out, eager_out, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(aot_gx, eager_gx, rtol=2e-2, atol=2e-2)

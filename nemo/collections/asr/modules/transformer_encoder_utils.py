@@ -21,6 +21,7 @@ from functools import lru_cache
 from importlib.util import find_spec
 
 import torch
+from torch._subclasses.fake_tensor import is_fake
 from torch.nn.attention.flex_attention import flex_attention
 
 from nemo.utils.dependency import is_module_available
@@ -45,8 +46,8 @@ _FLASH_ATTN_3_PACKAGE = next(
 
 def _get_flex_attention(x):
     """Select compiled CUDA FlexAttention or its eager CPU implementation."""
-    # An outer `torch.compile` captures `flex_attention` itself.
-    if not x.is_cuda or torch.compiler.is_compiling():
+    # An outer `torch.compile` or direct AOT trace captures `flex_attention` itself.
+    if not x.is_cuda or torch.compiler.is_compiling() or is_fake(x):
         return flex_attention
     return _compiled_flex_attention()
 

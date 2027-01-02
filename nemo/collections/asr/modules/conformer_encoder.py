@@ -1046,7 +1046,7 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
             if self.pos_enc.xscale:
                 x = x * self.pos_enc.xscale
             x = self.pos_enc.dropout(x)
-            pos_emb = self._packed_rel_pos_emb(attention_context, key_window)
+            pos_emb = self._packed_rel_pos_emb(attention_context)
 
         # the depthwise convolutions take the boundaries from the context where their Triton kernel runs;
         # elsewhere, or for a block without the context argument, they run over one gapped layout
@@ -1084,7 +1084,7 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
                 if conv_layout is not None:
                     conv_layout = packed_slot_layout(packed, gap=conv_gap)
                 if pos_emb is not None:
-                    pos_emb = self._packed_rel_pos_emb(attention_context, key_window)
+                    pos_emb = self._packed_rel_pos_emb(attention_context)
             if self.is_access_enabled(getattr(self, "model_guid", None)):
                 if self.interctc_capture_at_layers is None:
                     self.interctc_capture_at_layers = self.access_cfg.get('interctc', {}).get('capture_layers', [])
@@ -1277,11 +1277,7 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
             )
         return packed
 
-    def _packed_rel_pos_emb(
-        self,
-        attention_context: PackedAttentionContext,
-        key_window: tuple[torch.Tensor | None, torch.Tensor | None] | None,
-    ) -> torch.Tensor:
+    def _packed_rel_pos_emb(self, attention_context: PackedAttentionContext) -> torch.Tensor:
         """The relative positions the packed attention reads for ``attention_context``, with their dropout."""
         if self.self_attention_model == 'rel_pos_local_attn':
             # the relative positions of the window, as LocalAttRelPositionalEncoding.forward
@@ -1290,12 +1286,7 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
             # the relative positions L - 1 down to -(L - 1) for the table length L,
             # as RelPositionalEncoding.forward
             center_pos = self.pos_enc.pe.size(1) // 2 + 1
-            table_len = attention_context.rel_pos_max_seqlen
-            if attention_context.key_window_is_bounded and attention_context.max_seqlen > 0:
-                # no key is further from its query than the window reaches, so a shorter table serves it
-                positions = torch.arange(attention_context.max_seqlen)
-                reach = max((positions - key_window[0]).max(), (key_window[1] - positions).max())
-                table_len = min(table_len, int(reach) + 1)
+            table_len = attention_context.rel_pos_table_len
             pos_emb = self.pos_enc.pe[:, center_pos - table_len : center_pos + table_len - 1]
         if self.pos_enc.dropout_emb:
             pos_emb = self.pos_enc.dropout_emb(pos_emb)
@@ -1315,7 +1306,8 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
 
         What ``_create_masks`` masks in the padded forward, in the form of ``PackedAttentionContext(key_window=...)``:
         None for the full context, and None in place of a bound for a side without a limit.
-        The bounds are host tensors: they are metadata of ``max_seqlen`` entries, and the forward reads their reach.
+        The bounds are host tensors: they are metadata of ``max_seqlen`` entries,
+        and the context reads their reach for the position table.
         """
         positions = torch.arange(max_seqlen)
         if self.self_attention_model == 'rel_pos_local_attn':

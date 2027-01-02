@@ -500,6 +500,42 @@ class TestPackedCapacityMode:
             for gradient in torch.autograd.grad(out.sum(), (q, k, v)):
                 assert torch.equal(gradient, torch.zeros_like(q))
 
+    @pytest.mark.parametrize("att_context_size", [[3, -1], [3, 2]], ids=["one_sided", "two_sided"])
+    def test_key_window_without_utterances(self, att_context_size):
+        """A capacity without tokens and a length bound of zero leaves the window bounds without an entry."""
+        lengths = torch.zeros(2, dtype=torch.int64)
+        packed = PackedEncoderActivations(
+            torch.zeros(4, 2), lengths, lengths_to_cu_seqlens(lengths), max_seqlen=0, bounded=True
+        )
+        positions = torch.arange(0)
+        left, right = att_context_size
+        context = PackedAttentionContext(
+            packed, key_window=(positions - left, positions + right if right >= 0 else None)
+        )
+        start, end = context.key_spans()
+        assert (end <= start).all()
+        assert context.rel_pos_table_len == context.rel_pos_max_seqlen
+        q, k, v = (torch.randn(4, 2, 4, requires_grad=True) for _ in range(3))
+        bias = torch.randn(4, 2, 2 * context.rel_pos_table_len - 1)
+        out = packed_attention(q, k, v, context, rel_pos_bias=bias)
+        assert torch.equal(out, torch.zeros_like(q))
+        for gradient in torch.autograd.grad(out.sum(), (q, k, v)):
+            assert torch.equal(gradient, torch.zeros_like(q))
+        # the encoder under the same window, forward and backward
+        encoder = _encoder(att_context_size=att_context_size).double()
+        features = PackedEncoderActivations(
+            torch.zeros(64, 16, dtype=torch.float64),
+            lengths,
+            lengths_to_cu_seqlens(lengths),
+            max_seqlen=0,
+            bounded=True,
+        )
+        encoded = encoder.forward_sequence_packed(features)
+        assert encoded.bounded and torch.isfinite(encoded.data).all()
+        encoded.data.sum().backward()
+        for name, parameter in encoder.named_parameters():
+            assert parameter.grad is None or torch.isfinite(parameter.grad).all(), name
+
     def test_front_end_statistics_equal_dynamic(self):
         audio = _waveforms(self.lengths)
         states = []

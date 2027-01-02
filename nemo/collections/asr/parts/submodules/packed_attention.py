@@ -15,16 +15,14 @@
 
 """Self- and cross-attention over sequence-packed activations with explicit per-sequence boundaries."""
 
-import functools
 import math
 from collections.abc import Callable
+from dataclasses import dataclass
 
 import torch
-import torch._dynamo
 import torch.nn.functional as F
 from torch import Tensor
 from torch.nn.attention import SDPBackend, sdpa_kernel
-from torch.nn.attention.flex_attention import BlockMask, flex_attention
 
 from nemo.collections.asr.parts.packed_sequence import (
     PackedEncoderActivations,
@@ -36,78 +34,70 @@ from nemo.collections.asr.parts.packed_sequence import (
 from nemo.core.utils.optional_libs import TRITON_AVAILABLE
 
 if TRITON_AVAILABLE:
-    from nemo.collections.asr.parts.triton.rel_pos_attention import (
-        PACKED_REL_POS_ATTENTION_DTYPES,
-        packed_rel_pos_attention,
-    )
+    from nemo.collections.asr.parts.triton.rel_pos_attention import attention_spans, packed_rel_pos_attention
 
 __all__ = [
+    "ChunkedKeyWindow",
     "PackedAttentionContext",
-    "document_block_mask",
     "packed_attention",
-    "packed_attention_supports_dropout",
+    "packed_attention_unsupported_reason",
     "packed_cross_attention",
 ]
 
-# the sparse block size of FlexAttention; the document block mask is built at this granularity
-BLOCK_SIZE = 128
-# The head width the FlexAttention kernels see is rounded up to a power of two from this floor,
-# the smallest width their Triton kernels take (tl.dot); the zero features change nothing and the output is sliced.
-# The kernels round the width to the next power of two internally anyway, and torch's tuned kernel configurations
-# are keyed by the powers of two 64, 128 and 256: any other width falls to a generic configuration
-# whose shared memory exceeds the 101 KB of consumer Blackwell GPUs (torch 2.12, width 44, the FastConformer Small head).
-FLEX_MIN_HEAD_DIM = 16
-# FlexAttention is the relative-position path without Triton
-# (with it, nemo.collections.asr.parts.triton.rel_pos_attention runs; float64 takes the reference path).
-# Its kernels are compiled statically per shape
-# (a fully dynamic compile cannot trace the computed gather of the relative-position bias;
-# only the bias's token axis is marked dynamic, see _flex_packed_attention).
-# The token axis and the relative-position width the kernels see are rounded up to powers of two
-# from these floors, so the kernels of a run are bounded by the logarithms of the two ranges,
-# not by the number of distinct batches, and the recompile limit below leaves room for them.
-# Reaching the limit anyway is an error, not a fallback: past its limit Dynamo runs a function eagerly,
-# and eager flex_attention materializes the dense scores over the padded token axis.
-TOKEN_PADDING = 4096
-LENGTH_PADDING = 128
-RECOMPILE_LIMIT = 64
 # The memory-efficient attention kernel takes head widths that are multiples of 4 in float32 and of 8 in half precision;
 # the head axis is zero-padded to a multiple of this, which changes neither the scores nor the context vectors.
 EFFICIENT_HEAD_DIM_MULTIPLE = 8
 
 
+@dataclass(frozen=True)
+class ChunkedKeyWindow:
+    """A limited attention context, for example for cache-aware streaming.
+
+    The window divides each utterance into chunks of ``chunk`` frames.
+    All frames in a chunk attend to the same range of frames. The range starts ``left`` frames before the first frame
+    of the chunk, and ends ``right`` frames after the last frame of the chunk.
+
+    These examples show the window for each ``att_context_style``:
+
+    - ``regular`` with ``[60, 4]`` is ``ChunkedKeyWindow(60, 4)``. Frame 60 attends to frames 0 to 64.
+    - ``chunked_limited`` with ``[60, 4]`` is ``ChunkedKeyWindow(60, 0, chunk=5)``.
+      Frames 60 to 64 are one chunk, and all of them attend to frames 0 to 64.
+      Frame 64 is the last frame of the chunk, so it attends to no frames after it.
+    - ``chunked_limited_with_rc`` with ``[60, 5, 4]`` is ``ChunkedKeyWindow(60, 4, chunk=5)``.
+      Frames 60 to 64 are one chunk, and all of them attend to frames 0 to 68.
+      Frame 64 attends to the 4 frames after the chunk.
+
+    Args:
+        left: number of frames before the first frame of the chunk. None means no limit.
+        right: number of frames after the last frame of the chunk. None means no limit.
+        chunk: number of frames in each chunk. With the default of 1, each frame is its own chunk.
+    """
+
+    left: int | None
+    right: int | None
+    chunk: int = 1
+
+    def __post_init__(self):
+        if self.chunk < 1 or min(side for side in (self.left, self.right, 0) if side is not None) < 0:
+            raise ValueError(f"chunk must be at least 1, and left and right must not be negative, got {self}.")
+
+
 class PackedAttentionContext:
     """Packing metadata of one batch, shared by all attention layers of a packed forward.
 
-    On CUDA with Triton the relative-position attention runs the kernel of
-    :mod:`nemo.collections.asr.parts.triton.rel_pos_attention` over the utterance boundaries as they are.
-    Without it, with ``rel_pos_kernel`` off, or with a limited attention context (``key_window``),
-    FlexAttention runs with a block mask derived from the boundaries,
-    without evaluating a mask over the dense token grid:
-    a key block is complete for a query block when both lie inside the same utterance,
-    partial when it intersects an utterance that the query block touches,
-    and skipped otherwise.
-    A limited attention context (``key_window``) narrows the keys of every token inside its utterance,
-    and the block mask skips the key blocks outside of it.
+    Each frame attends to one contiguous range of frames in its utterance.
+    ``key_window`` limits this range.
 
     Args:
         packed: the packed activations entering the encoder layers; only their sequence metadata is used.
-        key_window: a limited attention context, or None for the whole utterance:
-            the first and the last key position that a query at each position of an utterance attends to,
-            two integer tensors of shape ``(max_seqlen,)`` indexed by the query position, on any device,
-            either of them None for a side without a limit (both None is the whole utterance).
-            Positions beyond the utterance are cut off, and a token always attends to itself.
-        rel_pos_kernel: whether relative-position attention runs the Triton kernel where it can (the default),
-            or FlexAttention on CUDA whatever the dtype, the backend before the kernel,
-            which computes in float32 and has no dropout on the attention weights.
-            The kernel knows the utterance boundaries only, so a context with a key window never runs it.
+        key_window: the limited attention context, or None for the full context.
     """
 
     def __init__(
         self,
         packed: PackedEncoderActivations,
         *,
-        key_window: tuple[Tensor | None, Tensor | None] | None = None,
-        rel_pos_kernel: bool = True,
+        key_window: ChunkedKeyWindow | None = None,
     ):
         self.lengths = packed.lengths
         self.cu_seqlens = packed.cu_seqlens
@@ -119,37 +109,11 @@ class PackedAttentionContext:
         self.device = packed.data.device
         self.sequence_ids = packed_sequence_ids(packed)
         self.position_ids = packed_encoder_position_ids(packed)
-        # the shapes the compiled FlexAttention kernels see, see TOKEN_PADDING and LENGTH_PADDING
-        self.padded_total_tokens = _padded_size(self.total_tokens, TOKEN_PADDING)
-        self.padded_max_seqlen = _padded_size(self.max_seqlen, LENGTH_PADDING)
-        if key_window is not None:
-            first_key, last_key = key_window
-            for bound in (first_key, last_key):
-                if bound is None:
-                    continue
-                if bound.shape != (self.max_seqlen,):
-                    raise ValueError(
-                        f"key_window bounds must have shape ({self.max_seqlen},), one entry per position "
-                        f"of the longest utterance, got {tuple(bound.shape)}."
-                    )
-                if bound.dtype == torch.bool or bound.is_floating_point() or bound.is_complex():
-                    raise TypeError(f"key_window bounds must be integer tensors, got {bound.dtype}.")
-            if first_key is None and last_key is None:
-                key_window = None
         self.key_window = key_window
-        # whether the window limits both sides, so that no key is further from its query than the window reaches
-        self.key_window_is_bounded = key_window is not None and key_window[0] is not None and key_window[1] is not None
-        # the Triton kernel reads the relative-position table of the longest utterance (at least one row),
-        # FlexAttention one of its rounded length; a key window is FlexAttention's, the kernel has none
-        self.rel_pos_kernel = (
-            rel_pos_kernel and TRITON_AVAILABLE and self.device.type == "cuda" and self.key_window is None
-        )
-        self.rel_pos_max_seqlen = max(self.max_seqlen, 1) if self.rel_pos_kernel else self.padded_max_seqlen
-        self._block_mask = None
-        self._bias_rows = None
         self._sequence_slices = None
         self._seq_lens = None
         self._key_spans = None
+        self._attention_spans = None
         self._efficient_self_meta = None
 
     @classmethod
@@ -157,7 +121,6 @@ class PackedAttentionContext:
         cls,
         lengths: Tensor,
         *,
-        rel_pos_kernel: bool = True,
         total_capacity: int | None = None,
         max_seqlen: int | None = None,
     ) -> "PackedAttentionContext":
@@ -169,7 +132,6 @@ class PackedAttentionContext:
         Args:
             lengths: sequence lengths of shape ``(B,)`` in an integer dtype, none negative,
                 with a sum that fits the int32 offsets of the variable-length kernels.
-            rel_pos_kernel: as for the constructor.
             total_capacity: the rows of the token buffer of a bounded context, at least the sum of the lengths;
                 an int in ``[0, 2**31 - 1]``.
             max_seqlen: a bound of the lengths of a bounded context; an int in ``[0, 2**31 - 1]``.
@@ -191,7 +153,7 @@ class PackedAttentionContext:
             packed = PackedEncoderActivations.from_validated(
                 placeholder, lengths, lengths_to_cu_seqlens(lengths), max_seqlen, bounded=True
             )
-            return cls(packed, rel_pos_kernel=rel_pos_kernel)
+            return cls(packed)
         # one host copy serves the checks and the host values the kernels need
         host_lengths = lengths.tolist()
         if any(length < 0 for length in host_lengths):
@@ -203,7 +165,7 @@ class PackedAttentionContext:
         packed = PackedEncoderActivations.from_validated(
             placeholder, lengths, lengths_to_cu_seqlens(lengths), max(host_lengths, default=0)
         )
-        return cls(packed, rel_pos_kernel=rel_pos_kernel)
+        return cls(packed)
 
     def valid_rows(self) -> Tensor:
         """Boolean mask of the rows that hold valid tokens, shape ``(T_total,)``."""
@@ -229,16 +191,36 @@ class PackedAttentionContext:
                 # the slack rows belong to no utterance: the sentinel gives them an empty span
                 sequence_ids = torch.where(sequence_ids < self.lengths.numel(), sequence_ids, -1)
             first = offsets[sequence_ids]
-            start, end = first, offsets[sequence_ids + 1]
+            start, end = first, torch.where(sequence_ids < 0, first, offsets[sequence_ids + 1])
             if self.key_window is not None:
-                first_key, last_key = self.key_window
-                positions = self.position_ids
-                if first_key is not None:
-                    start = first + torch.minimum(first_key.to(self.device)[positions], positions).clamp(min=0)
-                if last_key is not None:
-                    end = torch.minimum(first + torch.maximum(last_key.to(self.device)[positions], positions) + 1, end)
+                window = self.key_window
+                chunk_start = self.position_ids - self.position_ids % window.chunk
+                if window.left is not None:
+                    start = first + (chunk_start - window.left).clamp(min=0)
+                if window.right is not None:
+                    end = torch.minimum(first + chunk_start + window.chunk + window.right, end)
             self._key_spans = (start, end)
         return self._key_spans
+
+    @property
+    def reach(self) -> tuple[int, int]:
+        """The maximum distance from a frame to the frames that it attends to, before it and after it.
+
+        For ``ChunkedKeyWindow(60, 0, chunk=5)``, the reach is ``(64, 4)``.
+        The last frame of a chunk attends to 64 frames before it. The first frame attends to 4 frames after it.
+        The reach is never more than ``max_seqlen - 1``.
+        """
+        longest = max(self.max_seqlen - 1, 0)
+        if self.key_window is None:
+            return longest, longest
+        left, right, extra = self.key_window.left, self.key_window.right, self.key_window.chunk - 1
+        return tuple(longest if side is None else min(extra + side, longest) for side in (left, right))
+
+    def attention_spans(self) -> Tensor:
+        """The attention mask for the Triton kernel. All layers share one copy."""
+        if self._attention_spans is None:
+            self._attention_spans = attention_spans(*self.key_spans())
+        return self._attention_spans
 
     @property
     def seq_starts(self) -> Tensor:
@@ -252,106 +234,6 @@ class PackedAttentionContext:
             self._seq_lens = self.lengths.to(torch.int32)
         return self._seq_lens
 
-    def block_mask(self) -> BlockMask:
-        """The block mask of the utterances and the key window over the padded token axis, built once per batch."""
-        if self._block_mask is None:
-            self._block_mask = document_block_mask(
-                self.sequence_ids,
-                self.cu_seqlens,
-                self.total_tokens,
-                padded_total_tokens=self.padded_total_tokens,
-                key_spans=self.key_spans(),
-            )
-        return self._block_mask
-
-    def bias_rows(self) -> Tensor:
-        """The relative-position bias row of every position of the padded token axis.
-
-        Tokens read their own row and the tail beyond the last token reads the last token's row,
-        so the kernels gather the bias in bounds without a padded copy of it; the tail is masked.
-        """
-        if self._bias_rows is None:
-            rows = torch.arange(self.padded_total_tokens, device=self.device)
-            self._bias_rows = rows.clamp(max=max(self.total_tokens - 1, 0))
-        return self._bias_rows
-
-
-def document_block_mask(
-    sequence_ids: Tensor,
-    cu_seqlens: Tensor,
-    total_tokens: int,
-    padded_total_tokens: int | None = None,
-    key_spans: tuple[Tensor, Tensor] | None = None,
-) -> BlockMask:
-    """Build the FlexAttention block mask that confines attention to the utterance of every token, or to its key span.
-
-    Args:
-        sequence_ids: utterance index of every token, shape ``(T_total,)``.
-        cu_seqlens: cumulative token counts, shape ``(B + 1,)``.
-        total_tokens: number of tokens.
-        padded_total_tokens: length of the token axis the kernel sees, ``total_tokens`` by default;
-            the tail beyond ``total_tokens`` belongs to no utterance and its blocks are skipped.
-        key_spans: a narrower attention context than the utterance: the keys of every token
-            as a span ``[start, end)`` of the token axis inside its utterance, two tensors of shape ``(T_total,)``
-            (see ``PackedAttentionContext.key_spans``, which builds them; they are not checked here);
-            the whole utterance by default.
-
-    Returns:
-        The block mask over the padded token axis.
-    """
-    if total_tokens <= 0:
-        raise ValueError("document_block_mask needs at least one token.")
-    if padded_total_tokens is None:
-        padded_total_tokens = total_tokens
-    if padded_total_tokens < total_tokens:
-        raise ValueError("padded_total_tokens must not be smaller than total_tokens.")
-    device = sequence_ids.device
-    num_blocks = -(-padded_total_tokens // BLOCK_SIZE)
-    if key_spans is None:
-        offsets = cu_seqlens.to(torch.int64)
-        key_spans = (offsets[sequence_ids], offsets[sequence_ids + 1])
-    # FlexAttention evaluates the mask on the block-rounded grid, so the tail beyond the last token
-    # must index safely; the tail attends to itself, which no token's span reaches.
-    tail = num_blocks * BLOCK_SIZE - total_tokens
-    span_starts = torch.nn.functional.pad(key_spans[0], (0, tail), value=total_tokens)
-    span_ends = torch.nn.functional.pad(key_spans[1], (0, tail), value=num_blocks * BLOCK_SIZE)
-    # per query block the spans of its tokens; the tail has none, so it widens no hull and completes no block
-    block_span_starts = torch.nn.functional.pad(key_spans[0], (0, tail), value=num_blocks * BLOCK_SIZE)
-    block_span_starts = block_span_starts.view(num_blocks, BLOCK_SIZE)
-    block_span_ends = torch.nn.functional.pad(key_spans[1], (0, tail), value=0).view(num_blocks, BLOCK_SIZE)
-    block_starts = (torch.arange(num_blocks, device=device) * BLOCK_SIZE).view(1, -1)
-    block_ends = block_starts + BLOCK_SIZE
-    # a key block is needed when it intersects the hull of the key spans of a query block,
-    intersects = (block_starts < block_span_ends.amax(dim=1, keepdim=True)) & (
-        block_ends > block_span_starts.amin(dim=1, keepdim=True)
-    )
-    # and complete when every query of the block attends to all of its keys;
-    # no span reaches into the tail, so a partially filled block keeps its mask evaluation, as queries and as keys
-    full = (block_span_starts.amax(dim=1, keepdim=True) <= block_starts) & (
-        block_span_ends.amin(dim=1, keepdim=True) >= block_ends
-    )
-    partial = intersects & ~full
-
-    def ordered(blocks: Tensor) -> tuple[Tensor, Tensor]:
-        count = blocks.sum(dim=-1, dtype=torch.int32)
-        indices = torch.argsort(blocks.to(torch.int8), dim=-1, descending=True, stable=True).to(torch.int32)
-        return count.view(1, 1, num_blocks), indices.view(1, 1, num_blocks, num_blocks)
-
-    def mask_mod(b, h, q_idx, kv_idx):
-        return (kv_idx >= span_starts[q_idx]) & (kv_idx < span_ends[q_idx])
-
-    kv_num_blocks, kv_indices = ordered(partial)
-    full_kv_num_blocks, full_kv_indices = ordered(full)
-    return BlockMask.from_kv_blocks(
-        kv_num_blocks,
-        kv_indices,
-        full_kv_num_blocks,
-        full_kv_indices,
-        BLOCK_SIZE=BLOCK_SIZE,
-        mask_mod=mask_mod,
-        seq_lengths=(padded_total_tokens, padded_total_tokens),
-    )
-
 
 def packed_attention(
     q: Tensor,
@@ -361,25 +243,17 @@ def packed_attention(
     *,
     pos_query: Tensor | None = None,
     pos_emb: Tensor | None = None,
-    rel_pos_bias: Tensor | None = None,
     dropout_p: float = 0.0,
     scale: float | None = None,
 ) -> Tensor:
     """Attend within utterances over token-flat queries, keys and values.
 
-    On CUDA, attention without a position term over the whole utterance runs variable-length FlashAttention
-    in half precision when available, and otherwise, with dropout, variable-length memory-efficient attention,
-    and attention over the whole utterance with the Transformer-XL position term given by its factors
-    runs the Triton kernel of :mod:`nemo.collections.asr.parts.triton.rel_pos_attention`
-    (float32, bfloat16 and float16, with dropout) where the context selects it (``context.rel_pos_kernel``);
-    everything else, the materialized ``rel_pos_bias`` and a limited attention context (``context.key_window``)
-    included, runs FlexAttention with the block mask of the context.
-    Elsewhere, and for float64 (FlexAttention's kernels compute in float32 at most),
-    the utterances are attended one at a time with dense attention,
-    which is also the reference of the unit tests.
-    Dense attention and memory-efficient attention copy the utterance boundaries from the GPU to the CPU,
-    also for a bounded context (capacity mode), so they cannot run inside a CUDA graph capture;
-    the other paths copy nothing.
+    On CUDA, this function uses FlashAttention if FlashAttention supports the inputs.
+    FlashAttention does not support float32, relative positions or a limited context.
+    For all other inputs on CUDA, this function uses the Triton kernel.
+
+    On the CPU and for float64, this function uses dense attention and processes one utterance at a time.
+    Dense attention copies the utterance boundaries to the CPU, so it cannot run in a CUDA graph capture.
 
     Args:
         q: queries, shape ``(T_total, H, d_k)``.
@@ -390,19 +264,10 @@ def packed_attention(
             with ``pos_emb`` the Transformer-XL position term ``pos_query[i] . pos_emb[c - (i - j)]``
             of query position ``i`` and key position ``j`` is scaled like the content scores and added to them;
             both or neither.
-        pos_emb: projected relative position embedding in the dtype of ``q``, as ``pos_query``,
-            shape ``(R, H, d_k)`` with odd ``R``,
-            whose row ``c = (R - 1) / 2`` is the relative position zero;
-            it covers at least ``context.rel_pos_max_seqlen - 1`` positions each way.
-            With a key window bounded on both sides a shorter one serves, provided no key is further
-            than ``c`` from its query, which is the caller's contract and not checked (it would take a device read).
-        rel_pos_bias: the position term materialized over the relative positions instead of its factors,
-            shape ``(T_total, H, R)`` with odd ``R`` and the row convention of ``pos_emb``
-            (``R = 2 * max_seqlen - 1`` indexes it by ``max_seqlen - 1 - (i - j)``);
-            the form of the FlexAttention and reference paths, which it keeps on.
-            Any floating-point dtype; the output keeps the dtype of ``q``.
-        dropout_p: dropout on the attention weights, in ``[0, 1]``, supported by every path but FlexAttention
-            (see ``packed_attention_supports_dropout``);
+        pos_emb: projected relative position embeddings, shape ``(sum(context.reach) + 1, H, d_k)``, dtype of ``q``.
+            The table has one row for each distance, from ``context.reach[0]`` frames before the query
+            to ``context.reach[1]`` frames after it. Row ``c = context.reach[0]`` is distance zero.
+        dropout_p: dropout on the attention weights, in ``[0, 1]``;
             ``1.0`` drops every weight, so the result is zero on every path.
         scale: finite score scale, ``1 / sqrt(d_k)`` by default; zero gives uniform weights,
             a negative scale turns the order of the scores around;
@@ -415,17 +280,16 @@ def packed_attention(
         ValueError: for inputs that do not match the context or each other (shape, dtype of ``q``, ``k``,
             ``v``, ``pos_query`` and ``pos_emb``, device) and for scalars outside their ranges,
             checked before the dispatch so that the backends reject these calls alike.
-        NotImplementedError: on CUDA for a ``dropout_p`` inside ``(0, 1)`` where FlexAttention would have to apply it.
+        NotImplementedError: if the inputs require the Triton kernel and Triton is not installed.
     """
     if not 0.0 <= dropout_p <= 1.0:
         raise ValueError(f"dropout_p must be in [0, 1], got {dropout_p}.")
     if isinstance(scale, Tensor) and scale.requires_grad:
         raise ValueError("scale is read as a number, so it must not require a gradient.")
-    # the compiled FlexAttention kernel takes a Python number
     scale = None if scale is None else float(scale)
     if scale is not None and not math.isfinite(scale):
         raise ValueError(f"scale must be finite, got {scale}.")
-    tensors = {"q": q, "k": k, "v": v, "pos_query": pos_query, "pos_emb": pos_emb, "rel_pos_bias": rel_pos_bias}
+    tensors = {"q": q, "k": k, "v": v, "pos_query": pos_query, "pos_emb": pos_emb}
     for name, tensor in tensors.items():
         if tensor is not None and tensor.device != context.device:
             raise ValueError(f"{name} is on {tensor.device}, the context on {context.device}.")
@@ -439,47 +303,18 @@ def packed_attention(
         raise ValueError(f"q, k and v must share one dtype, got {q.dtype}, {k.dtype} and {v.dtype}.")
     if (pos_query is None) != (pos_emb is None):
         raise ValueError("pos_query and pos_emb come together: give both or neither.")
-    if rel_pos_bias is not None and pos_query is not None:
-        raise ValueError("The position term comes either as rel_pos_bias or as pos_query and pos_emb, not both.")
     if pos_query is not None and (pos_query.dtype != q.dtype or pos_emb.dtype != q.dtype):
-        # the kernel and the materialization take the factors in the dtype of the queries
         raise ValueError(
             f"pos_query and pos_emb must have the dtype {q.dtype} of q, got {pos_query.dtype} and {pos_emb.dtype}."
         )
-    if rel_pos_bias is not None:
-        if not rel_pos_bias.is_floating_point():
-            raise ValueError(f"rel_pos_bias must have a floating-point dtype, got {rel_pos_bias.dtype}.")
-        if rel_pos_bias.dtype == torch.float64 and q.dtype != torch.float64:
-            # FlexAttention compiles no float64; the scores of narrower queries gain nothing from it
-            rel_pos_bias = rel_pos_bias.to(torch.float32)
     if scale is None:
         scale = 1.0 / math.sqrt(q.shape[-1])
-    if pos_query is not None and (
-        pos_query.shape != q.shape
-        or pos_emb.ndim != 3
-        or pos_emb.shape[1:] != q.shape[1:]
-        or pos_emb.shape[0] % 2 == 0
-    ):
+    pos_emb_shape = (sum(context.reach) + 1, *q.shape[1:])
+    if pos_query is not None and (pos_query.shape != q.shape or pos_emb.shape != pos_emb_shape):
         raise ValueError(
             f"pos_query must have the shape {tuple(q.shape)} of q "
-            f"and pos_emb the shape (R, {q.shape[1]}, {q.shape[2]}) with an odd R, "
+            f"and pos_emb the shape {pos_emb_shape}, one row for each distance that the context allows, "
             f"got {tuple(pos_query.shape)} and {tuple(pos_emb.shape)}."
-        )
-    if rel_pos_bias is not None and (
-        rel_pos_bias.ndim != 3 or rel_pos_bias.shape[:2] != q.shape[:2] or rel_pos_bias.shape[2] % 2 == 0
-    ):
-        raise ValueError(
-            f"rel_pos_bias must have shape ({q.shape[0]}, {q.shape[1]}, W) with an odd W, "
-            f"got {tuple(rel_pos_bias.shape)}."
-        )
-    rel_positions = pos_emb.shape[0] if pos_emb is not None else None
-    if rel_pos_bias is not None:
-        rel_positions = rel_pos_bias.shape[-1]
-    if rel_positions is not None and not context.key_window_is_bounded and rel_positions < 2 * context.max_seqlen - 1:
-        raise ValueError(
-            f"The position term covers {rel_positions} relative positions, but the utterances reach "
-            f"{2 * context.max_seqlen - 1} (2 * max_seqlen - 1); only a key window bounded on both sides "
-            "takes a narrower one."
         )
     if context.bounded:
         # the kernels neither read nor write the slack rows, so their gradients there are undefined;
@@ -493,16 +328,14 @@ def packed_attention(
         anchor = q.sum() + k.sum()
         if pos_query is not None:
             anchor = anchor + pos_query.sum() + pos_emb.sum()
-        if rel_pos_bias is not None:
-            anchor = anchor + rel_pos_bias.sum()
         return v + 0.0 * anchor.to(v.dtype)
     if dropout_p == 1.0:
         # every weight is dropped, as nn.Dropout(1.0) on the attention weights would:
         # zeros that keep the inputs in the autograd graph, the same on every backend
-        # (FlashAttention raises for it, FlexAttention has no dropout).
+        # (FlashAttention raises for it).
         # Each input is zeroed on its own, so that no sum of large values overflows on the way.
         out = 0.0 * q + 0.0 * k + 0.0 * v
-        for position_input in (pos_query, pos_emb, rel_pos_bias):
+        for position_input in (pos_query, pos_emb):
             if position_input is not None:
                 out = out + (0.0 * position_input).sum().to(out.dtype)
         return out
@@ -512,98 +345,59 @@ def packed_attention(
         factor = -1.0 if scale < 0.0 else 0.0
         q = factor * q
         pos_query = None if pos_query is None else factor * pos_query
-        rel_pos_bias = None if rel_pos_bias is None else factor * rel_pos_bias
         scale = -scale if scale < 0.0 else 1.0
     if q.is_cuda and q.dtype != torch.float64:
         # variable-length FlashAttention knows the utterance boundaries only, not a window inside them
-        if pos_query is None and rel_pos_bias is None and context.key_window is None:
-            flash = _flash_attention_varlen(q)
-            if flash is not None:
-                q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
-                out = flash(
-                    q,
-                    k,
-                    v,
-                    context.cu_seqlens,
-                    context.cu_seqlens,
-                    context.max_seqlen,
-                    context.max_seqlen,
-                    dropout_p=dropout_p,
-                    softmax_scale=scale,
-                    causal=False,
-                )
-                return _zero_slack_rows(out, context)
-            if dropout_p > 0.0:
-                # FlexAttention, the path without dropout, keeps the numerics of earlier versions
-                return _efficient_packed_attention(
-                    q, k, v, context, context, causal=False, dropout_p=dropout_p, scale=scale
-                )
-        elif pos_query is not None and context.rel_pos_kernel and q.dtype in PACKED_REL_POS_ATTENTION_DTYPES:
-            # the context's lengths and max_seqlen agree by construction: no device read for the check
-            return packed_rel_pos_attention(
-                q,
-                k,
-                v,
-                pos_query,
-                pos_emb,
-                context.seq_starts,
-                context.seq_lens,
+        flash = _flash_attention_varlen(q) if pos_query is None and context.key_window is None else None
+        if flash is not None:
+            out = flash(
+                q.contiguous(),
+                k.contiguous(),
+                v.contiguous(),
+                context.cu_seqlens,
+                context.cu_seqlens,
+                context.max_seqlen,
                 context.max_seqlen,
                 dropout_p=dropout_p,
-                scale=scale,
-                check_lengths=False,
+                softmax_scale=scale,
+                causal=False,
             )
-        if dropout_p > 0.0:
-            raise NotImplementedError(
-                "FlexAttention has no dropout on the attention weights. "
-                "rel_pos attention keeps its dropout through its Triton kernel "
-                "(Triton installed, float32, bfloat16 or float16), "
-                "abs_pos and rope attention through variable-length FlashAttention or memory-efficient attention, "
-                "both with the full attention context only; "
-                "otherwise, and for a limited attention context, set dropout_att: 0 on the encoder for packed sequences."
-            )
-        out = _flex_packed_attention(
-            q, k, v, context, rel_pos_bias=_materialized(pos_query, pos_emb, rel_pos_bias), scale=scale
+            return _zero_slack_rows(out, context)
+        reason = packed_attention_unsupported_reason(q.device, q.dtype)
+        if reason is not None:
+            raise NotImplementedError(reason)
+        # the context guarantees max_seqlen, so the kernel does not have to read the lengths back from the GPU
+        return packed_rel_pos_attention(
+            q,
+            k,
+            v,
+            pos_query,
+            pos_emb,
+            context.seq_starts,
+            context.seq_lens,
+            context.max_seqlen,
+            spans=None if context.key_window is None else context.attention_spans(),
+            lookback=context.reach[0],
+            dropout_p=dropout_p,
+            scale=scale,
+            check_lengths=False,
         )
-        return _zero_slack_rows(out, context)
     return _reference_packed_attention(
         q,
         k,
         v,
         context,
-        rel_pos_bias=_materialized(pos_query, pos_emb, rel_pos_bias),
+        rel_pos_bias=None if pos_query is None else torch.einsum("thd,rhd->thr", pos_query, pos_emb),
         dropout_p=dropout_p,
         scale=scale,
     )
 
 
-def packed_attention_supports_dropout(
-    device: torch.device,
-    dtype: torch.dtype,
-    head_dim: int,
-    *,
-    rel_pos: bool = False,
-    rel_pos_kernel: bool = True,
-    limited_context: bool = False,
-) -> bool:
-    """Whether ``packed_attention`` applies dropout on this device, dtype and head width: the dispatch rule.
-
-    Off CUDA, and on CUDA in float64, it always does (the dense reference path).
-    On CUDA without a position term over the whole utterance it always does:
-    variable-length FlashAttention where it runs, variable-length memory-efficient attention otherwise.
-    With the Transformer-XL position term (``rel_pos``), only where its Triton kernel runs:
-    selected (``rel_pos_kernel``, the switch of the ``PackedAttentionContext``), Triton installed,
-    in float32, bfloat16 or float16.
-    FlexAttention, the path otherwise and the path of every limited attention context (``limited_context``),
-    has no dropout.
-    """
-    if device.type != 'cuda' or dtype == torch.float64:
-        return True
-    if limited_context:
-        return False
-    if rel_pos:
-        return rel_pos_kernel and TRITON_AVAILABLE and dtype in PACKED_REL_POS_ATTENTION_DTYPES
-    return True
+def packed_attention_unsupported_reason(device: torch.device, dtype: torch.dtype) -> str | None:
+    """Return an error message if this device and dtype require Triton and Triton is not installed, or None."""
+    if device.type == 'cuda' and dtype != torch.float64 and not TRITON_AVAILABLE:
+        return "Attention over packed sequences on CUDA needs Triton."
+    return None
 
 
 def packed_cross_attention(
@@ -816,38 +610,6 @@ def _sequence_rows(context: PackedAttentionContext, sequences: list[int], device
     return torch.cat(rows).to(device)
 
 
-def _padded_size(value: int, floor: int) -> int:
-    """Round ``value`` up to a power of two, at least ``floor`` (a power of two itself)."""
-    return max(floor, 1 << max(value - 1, 0).bit_length())
-
-
-@functools.cache
-def _compiled_flex_attention() -> Callable:
-    """FlexAttention compiled statically per shape, at the first call so that importing the encoders stays cheap.
-
-    The compile goes through a function of this module, not through ``flex_attention`` itself:
-    Dynamo keeps a compiled function's entries on its code object and counts them against the recompile limit there,
-    so the kernels of this module would otherwise share the cache, and the limit, with every other compile
-    of ``flex_attention`` in the process (the Transformer encoders compile it with dynamic shapes),
-    and the entries of one site would send the other to eager FlexAttention.
-    """
-
-    def packed_flex_attention(q, k, v, score_mod, block_mask, scale):
-        return flex_attention(q, k, v, score_mod=score_mod, block_mask=block_mask, scale=scale)
-
-    return torch.compile(packed_flex_attention, dynamic=False)
-
-
-def _recompile_limit_patch():
-    """Dynamo settings for the per-shape FlexAttention kernels: room for RECOMPILE_LIMIT shapes, an error beyond."""
-    # torch renamed `cache_size_limit` to `recompile_limit`; older versions have only the old name
-    name = "recompile_limit" if hasattr(torch._dynamo.config, "recompile_limit") else "cache_size_limit"
-    settings = {name: max(getattr(torch._dynamo.config, name), RECOMPILE_LIMIT)}
-    if hasattr(torch._dynamo.config, "fail_on_recompile_limit_hit"):
-        settings["fail_on_recompile_limit_hit"] = True
-    return torch._dynamo.config.patch(**settings)
-
-
 def _flash_attention_varlen(q: Tensor) -> Callable | None:
     """The variable-length FlashAttention provider for bias-free attention, or None when it does not apply."""
     head_dim = q.shape[-1]
@@ -856,65 +618,7 @@ def _flash_attention_varlen(q: Tensor) -> Callable | None:
     # a function-level import: the modules package initializes the encoders, which import this module
     from nemo.collections.asr.modules.transformer_encoder_utils import _select_flash_attention_varlen
 
-    # the same width rule as packed_attention_supports_dropout
     return _select_flash_attention_varlen(q, static_eligible=True)
-
-
-def _materialized(pos_query: Tensor | None, pos_emb: Tensor | None, rel_pos_bias: Tensor | None) -> Tensor | None:
-    """The unscaled position term over all relative positions, shape ``(T_total, H, R)``, from either form."""
-    if pos_query is None:
-        return rel_pos_bias
-    return torch.einsum("thd,rhd->thr", pos_query, pos_emb)
-
-
-def _flex_packed_attention(
-    q: Tensor,
-    k: Tensor,
-    v: Tensor,
-    context: PackedAttentionContext,
-    *,
-    rel_pos_bias: Tensor | None,
-    scale: float,
-) -> Tensor:
-    total_tokens = context.total_tokens
-    padded_total = context.padded_total_tokens
-    tail = padded_total - total_tokens
-    head_dim = q.shape[-1]
-    # the power-of-two head width the kernels are tuned for, see FLEX_MIN_HEAD_DIM;
-    # zero features change neither the scores nor the context vectors, and the output is sliced back
-    width_pad = _padded_size(head_dim, FLEX_MIN_HEAD_DIM) - head_dim
-
-    def pad_tokens(tensor: Tensor) -> Tensor:
-        return torch.nn.functional.pad(tensor, (0, width_pad, 0, 0, 0, tail)) if tail or width_pad else tensor
-
-    score_mod = None
-    if rel_pos_bias is not None:
-        bias = rel_pos_bias
-        rows = context.bias_rows()
-        # the bias keeps its token axis (no padded copy), which the static compile would otherwise
-        # specialize on, one kernel per distinct token total of a run; the mark keeps that axis symbolic
-        torch._dynamo.maybe_mark_dynamic(bias, 0)
-        # the bias covers the relative positions (W - 1) / 2 down to -(W - 1) / 2;
-        # indices outside an utterance are masked, so clamping only keeps the gather in bounds,
-        # and the rows map the padded token axis onto the bias, which is not padded
-        center = (bias.shape[-1] - 1) // 2
-        last_index = bias.shape[-1] - 1
-
-        def score_mod(score, b, h, q_idx, kv_idx):
-            rel = (center - q_idx + kv_idx).clamp(0, last_index)
-            return score + bias[rows[q_idx], h, rel] * scale
-
-    compiled = _compiled_flex_attention()
-    with _recompile_limit_patch():
-        out = compiled(
-            pad_tokens(q).transpose(0, 1).unsqueeze(0),
-            pad_tokens(k).transpose(0, 1).unsqueeze(0),
-            pad_tokens(v).transpose(0, 1).unsqueeze(0),
-            score_mod=score_mod,
-            block_mask=context.block_mask(),
-            scale=scale,
-        )
-    return out.squeeze(0).transpose(0, 1)[:total_tokens, :, :head_dim]
 
 
 def _reference_packed_attention(
@@ -929,7 +633,7 @@ def _reference_packed_attention(
 ) -> Tensor:
     """Dense attention one utterance at a time, with the same position-term convention as the kernels."""
     outputs = []
-    center = (rel_pos_bias.shape[-1] - 1) // 2 if rel_pos_bias is not None else 0
+    center = context.reach[0]
     # scaled before the product like torch's scaled_dot_product_attention:
     # a product beyond the half-precision range whose scaled score is in range stays finite.
     # A scale above one is applied after the product, so that it does not enlarge an operand beyond the range.
@@ -951,14 +655,11 @@ def _reference_packed_attention(
         rows = torch.arange(length, device=q.device).view(length, 1)
         cols = torch.arange(length, device=q.device).view(1, length)
         if rel_pos_bias is not None:
-            # relative positions beyond a narrow bias lie outside the key window and are masked below;
+            # the bias has no row for distances outside the context. The mask below removes them;
             # advanced indices around the head slice move the heads to the last axis
             rel = (center - rows + cols).clamp(0, rel_pos_bias.shape[-1] - 1)
             bias = rel_pos_bias[start:end][rows, :, rel]
-            # a bias of another floating-point dtype: the sum and the softmax run in the wider of the two,
-            # as FlexAttention adds a float32 bias to half-precision scores
-            wider = torch.promote_types(scores.dtype, bias.dtype)
-            scores = scores.to(wider) + bias.permute(2, 0, 1).to(wider) * scale
+            scores = scores + bias.permute(2, 0, 1).to(compute_dtype) * scale
         if span_starts is not None:
             keys = cols + start
             outside = (keys < span_starts[start:end].view(length, 1)) | (keys >= span_ends[start:end].view(length, 1))

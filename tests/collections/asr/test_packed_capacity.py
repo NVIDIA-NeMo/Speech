@@ -979,7 +979,9 @@ class TestPackedCapacityAttentionCuda:
     def test_bounded_equals_dynamic(self, kind, dropout_p, dtype, monkeypatch):
         """Content rows and their gradients as without slack rows, slack rows and their gradients zero.
 
-        Float32 runs memory-efficient attention and FlexAttention, bfloat16 FlashAttention.
+        In float32, self-attention uses the Triton kernel.
+        Cross and causal attention use memory-efficient attention.
+        In bfloat16, all three use FlashAttention.
         With dropout 1 no kernel runs.
         """
         flash_provider = packed_attention_module._flash_attention_varlen

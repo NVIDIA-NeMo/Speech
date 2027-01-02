@@ -111,7 +111,6 @@ _BUNDLE_CONFIG_OVERRIDE_KEYS = frozenset(
         "asr_retain_packed_output_dropout_mask",
         "chunk_size_seconds",
         "diar_normalize_type",
-        "diar_packed_rel_pos_attention",
         "frame_shift_seconds",
         "max_speaker_count",
         "missing_rttm_target",
@@ -433,7 +432,6 @@ class ParallelExpertEncoderPT(ModelPT):
             chunk_size_seconds=self._cfg.get("chunk_size_seconds", None),
             sync_max_audio_length=self._cfg.get("sync_max_audio_length", False),
             max_speaker_count=self._cfg.get("max_speaker_count", 8),
-            diar_packed_rel_pos_attention=self._cfg.get("diar_packed_rel_pos_attention", None),
             allow_padded_fallback=self._cfg.get("allow_padded_fallback", False),
             # Timestamp artifacts are deployment inputs, not portable PEE architecture.
             ctc_timestamp_model_path=None,
@@ -536,8 +534,7 @@ class ParallelExpertEncoderPT(ModelPT):
         Load a PE bundle and return its inner encoder.
         Local ``.nemo`` paths are read directly and their ``encoder.*`` tensors are loaded into a fresh
         shell; other identifiers go through :meth:`from_pretrained`. ``config_overrides`` is restricted
-        to runtime-semantic fields (the speaker-feature contract, normalization, chunking, the packed
-        attention backend of the diarization branch, ``diar_packed_rel_pos_attention``) so it resolves legacy
+        to runtime-semantic fields (the speaker-feature contract, normalization, chunking) so it resolves legacy
         bundle ambiguity without allowing a recipe to replace the saved encoder architecture accidentally,
         and it requires a local path.
 
@@ -731,7 +728,6 @@ class ParallelExpertEncoder(nn.Module):
         max_speaker_count: int = 8,
         ctc_timestamp_model_path: Optional[str] = None,
         ctc_timestamp_alignment: Optional[Dict[str, Any]] = None,
-        diar_packed_rel_pos_attention: Optional[str] = None,
         allow_padded_fallback: bool = False,
         asr_packed_flash_attention_3: Optional[bool] = None,
     ):
@@ -765,12 +761,6 @@ class ParallelExpertEncoder(nn.Module):
             max_speaker_count (int): Fixed speaker dimension retained for boolean diarization timestamps.
             ctc_timestamp_model_path (Optional[str]): Runtime-only lightweight CTC timestamp artifact path.
             ctc_timestamp_alignment (Optional[Dict[str, Any]]): Timestamp aligner options, including backend selection.
-            diar_packed_rel_pos_attention (Optional[str]): Backend of the diarization encoder's ``rel_pos``
-                attention over packed sequences, ``'triton'`` or ``'flex'``, replacing the
-                ``packed_rel_pos_attention`` of its config; a runtime override of a bundle
-                (``config_overrides`` of :meth:`ParallelExpertEncoderPT.load_from_nemo`, the
-                ``pe_encoder_overrides`` of a SALM recipe), which leaves the saved architecture and weights
-                as they are. ``None`` keeps the config's backend.
             allow_padded_fallback (bool): Whether ``forward_sequence_packed`` may run a branch encoder
                 without a sequence-packed form for its configuration on the padded batch, with one warning.
                 By default such a branch is an error with the encoder's reason, not the slower path.
@@ -809,20 +799,6 @@ class ParallelExpertEncoder(nn.Module):
         self._feat_in = self.asr_encoder._feat_in
 
         diarization_model_cfg = _clone_config(diarization_model_cfg)
-        self.diar_packed_rel_pos_attention = diar_packed_rel_pos_attention
-        if diar_packed_rel_pos_attention is not None:
-            if diar_packed_rel_pos_attention not in ("triton", "flex"):
-                raise ValueError(
-                    f"diar_packed_rel_pos_attention must be 'triton' or 'flex', got {diar_packed_rel_pos_attention!r}."
-                )
-            diar_encoder_target = str(diarization_model_cfg.encoder.get("_target_", ""))
-            if not diar_encoder_target.endswith("ConformerEncoder"):
-                raise ValueError(
-                    "diar_packed_rel_pos_attention selects the packed rel_pos attention backend of a ConformerEncoder "
-                    f"diarization branch; the diarization encoder is {diar_encoder_target or 'unnamed'}."
-                )
-            with open_dict(diarization_model_cfg.encoder):
-                diarization_model_cfg.encoder.packed_rel_pos_attention = diar_packed_rel_pos_attention
         if diar_normalize_type is None:
             diar_normalize_type = diarization_model_cfg.get("preprocessor", {}).get("normalize", None)
         self.diar_normalize_type = diar_normalize_type
@@ -1093,11 +1069,9 @@ class ParallelExpertEncoder(nn.Module):
     ) -> PackedEncoderActivations:
         """
         Run an encoder token-flat, optionally splitting after feature stacking.
-        Encoders without ``forward_sequence_packed``, or whose ``supports_sequence_packed_output``
-        denies it for their configuration (a ``ConformerEncoder`` training with attention dropout
-        on a packed attention backend without it, FlexAttention, for one;
-        its ``sequence_packed_unsupported_reason`` lists them), raise unless ``allow_padded_fallback`` is set;
-        then they fall back to a padded forward and are re-packed, with a warning.
+        Some encoder configurations do not support packed input, for example a ``ConformerEncoder`` on CUDA
+        without Triton. By default, these configurations raise an error that gives the reason.
+        If ``allow_padded_fallback`` is set, the encoder logs a warning and runs on the padded batch.
         When a chunk size is set and an utterance exceeds it, feature stacking runs
         once over each full utterance, and the encoder layers then see each chunk as an
         independent sequence. Chunking requires ``subsampling='feature_stacking'``.

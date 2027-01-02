@@ -47,7 +47,11 @@ import torch.nn as nn
 import torch.nn.attention
 import torch.nn.functional as F
 
-from nemo.collections.asr.parts.submodules.packed_attention import PackedAttentionContext, packed_attention
+from nemo.collections.asr.parts.submodules.packed_attention import (
+    ChunkedKeyWindow,
+    PackedAttentionContext,
+    packed_attention,
+)
 from nemo.utils import avoid_float16_autocast_context
 
 __all__ = [
@@ -247,9 +251,9 @@ class MultiHeadAttention(nn.Module):
         Args:
             x: layer input of all utterances, shape ``(T_total, n_feat)``.
             context: packing metadata of the batch.
-            pos_emb: relative positional embedding ``(1, 2 * context.rel_pos_max_seqlen - 1, n_feat)``,
-                or a shorter one that covers the reach of a key window bounded on both sides;
-                used by the Transformer-XL subclass only.
+            pos_emb: relative position embeddings, one for each distance in ``context.reach``,
+                shape ``(1, sum(context.reach) + 1, n_feat)``.
+                Only the Transformer-XL subclass uses it.
 
         Returns:
             The attention output, shape ``(T_total, n_feat)``.
@@ -583,11 +587,10 @@ class RelPositionMultiHeadAttentionLongformer(RelPositionMultiHeadAttention):
 
         Args:
             x: layer input of all utterances, shape ``(T_total, n_feat)``.
-            context: packing metadata of the batch, whose ``key_window`` must hold the keys
-                ``att_context_size`` around every query (the positions ``i - w`` to ``i + w`` for query ``i``);
-                the caller's contract, since comparing it would take a device read.
-            pos_emb: relative positional embedding of the window, shape ``(1, 2 * w + 1, n_feat)``
-                for the context ``[w, w]``.
+            context: packing metadata of the batch.
+                For the context ``[w, w]``, its ``key_window`` must be ``ChunkedKeyWindow(w, w)``.
+            pos_emb: relative position embeddings, one for each distance in ``context.reach``,
+                shape ``(1, sum(context.reach) + 1, n_feat)``.
 
         Returns:
             The attention output, shape ``(T_total, n_feat)``.
@@ -595,14 +598,8 @@ class RelPositionMultiHeadAttentionLongformer(RelPositionMultiHeadAttention):
         reason = self.sequence_packed_unsupported_reason()
         if reason is not None:
             raise NotImplementedError(reason)
-        if not context.key_window_is_bounded:
+        if context.key_window != ChunkedKeyWindow(*self.att_context_size):
             raise ValueError("Local attention over packed sequences needs the key window of att_context_size.")
-        window = 2 * self.att_context_size[0] + 1
-        if pos_emb is None or pos_emb.size(1) != window:
-            raise ValueError(
-                f"Local attention with att_context_size={list(self.att_context_size)} needs pos_emb of "
-                f"{window} relative positions, got {None if pos_emb is None else pos_emb.size(1)}."
-            )
         return super().forward_packed(x, context, pos_emb=pos_emb)
 
     def sequence_packed_unsupported_reason(self) -> str | None:

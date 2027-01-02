@@ -117,10 +117,10 @@ def make_conformer_encoder(dropout_att: float, **overrides) -> ConformerEncoder:
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_independent_dual_encoder_needs_the_padded_fallback_for_a_branch_without_native_packed_support(monkeypatch):
-    """A ConformerEncoder branch training with attention dropout over rel_pos attention has no native packed form
-    on CUDA without the Triton attention kernel (FlexAttention has no dropout): the dual encoder still constructs
-    in training mode and refuses the step with that reason; with ``allow_padded_fallback=True`` it runs
-    that branch padded and re-packs it, and the step completes forward and backward."""
+    """On CUDA without Triton, a ConformerEncoder branch raises an error.
+
+    With ``allow_padded_fallback=True``, the branch runs on the padded batch. The forward and the backward succeed.
+    """
     monkeypatch.setattr(packed_attention_module, "TRITON_AVAILABLE", False)
     torch.manual_seed(7)
     asr = make_conformer_encoder(dropout_att=0.1)
@@ -137,15 +137,13 @@ def test_independent_dual_encoder_needs_the_padded_fallback_for_a_branch_without
     asr.forward_sequence_packed = record_native_call
     features = torch.randn(2, 4, 17, device="cuda")
     lengths = torch.tensor([17, 10], dtype=torch.int64, device="cuda")
-    with pytest.raises(NotImplementedError, match="keeps its dropout through its Triton kernel"):
+    with pytest.raises(NotImplementedError, match="needs Triton"):
         dual.forward_sequence_packed(pack_encoder_output(features.transpose(1, 2), lengths), lengths)
     dual.allow_padded_fallback = True
     output = dual.forward_sequence_packed(pack_encoder_output(features.transpose(1, 2), lengths), lengths)
     assert native_calls == [] and output.data.shape == (14, 64) and torch.isfinite(output.data).all()
     output.data.square().mean().backward()
     assert any(parameter.grad is not None for parameter in asr.parameters())
-    dual.eval()
-    assert asr.supports_sequence_packed_output
 
 
 def _batch_norm_statistics(encoder: ConformerEncoder) -> dict[str, torch.Tensor]:

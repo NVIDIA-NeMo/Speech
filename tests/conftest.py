@@ -254,7 +254,7 @@ def fast_triton_tiles(monkeypatch):
     from nemo.collections.asr.parts.triton import packed_depthwise_conv, rel_pos_attention
 
     monkeypatch.setattr(packed_depthwise_conv, "BLOCK_R", 8)
-    for name in ("FORWARD_TILES", "BACKWARD_TILES", "BACKWARD_TILES_WIDE"):
+    for name in ("FORWARD_TILES", "FORWARD_TILES_WINDOW", "BACKWARD_TILES", "BACKWARD_TILES_WIDE"):
         monkeypatch.setattr(rel_pos_attention, name, (getattr(rel_pos_attention, name)[-1],))
     monkeypatch.setattr(rel_pos_attention, "_tiles_in_use", {})
 

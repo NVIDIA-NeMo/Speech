@@ -212,7 +212,11 @@ def _rel_pos_kernel_attention(
     max_seqlen: int,
 ) -> torch.Tensor:
     """Transformer-XL attention of token-flat Q/K/V on the Triton kernel; the caller bounds ``seq_lens``."""
-    p = attn.linear_pos(pos_emb[0]).view(-1, attn.n_heads, attn.head_dim).to(q.dtype)
+    # pos_emb has rows for the padded length, which can be more than max_seqlen.
+    # The kernel accepts only the rows for max_seqlen.
+    center = pos_emb.size(1) // 2
+    pos_emb = pos_emb[0, center - max_seqlen + 1 : center + max_seqlen]
+    p = attn.linear_pos(pos_emb).view(-1, attn.n_heads, attn.head_dim).to(q.dtype)
     return packed_rel_pos_attention(
         q + attn.pos_bias_u.to(q.dtype),
         k,

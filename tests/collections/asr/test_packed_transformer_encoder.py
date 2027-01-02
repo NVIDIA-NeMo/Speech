@@ -1064,10 +1064,11 @@ def test_sequence_packed_cuda_relative_position_kernel_gradients(monkeypatch, au
             layer.attn.pos_bias_u.normal_()
             layer.attn.pos_bias_v.normal_()
     packed_encoder = copy.deepcopy(padded_encoder)
-    padded_input = torch.randn(2, 8, 32, device="cuda", requires_grad=True)
+    # the padded length is 2 frames more than the longest utterance
+    padded_input = torch.randn(2, 10, 32, device="cuda", requires_grad=True)
     packed_input = padded_input.detach().clone().requires_grad_()
     lengths = torch.tensor([8, 3], device="cuda")
-    valid = torch.arange(8, device="cuda")[None, :] < lengths[:, None]
+    valid = torch.arange(10, device="cuda")[None, :] < lengths[:, None]
     projection = torch.randn(int(lengths.sum()), 32, generator=torch.Generator().manual_seed(1)).cuda()
 
     with torch.autocast("cuda", dtype=torch.bfloat16, enabled=autocast):

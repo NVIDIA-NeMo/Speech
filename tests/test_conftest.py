@@ -326,6 +326,7 @@ class TestFastTritonTilesAndGpuSelection:
 
         orig_block_r = packed_depthwise_conv.BLOCK_R
         orig_fwd = rel_pos_attention.FORWARD_TILES
+        orig_window = rel_pos_attention.FORWARD_TILES_WINDOW
         orig_bwd = rel_pos_attention.BACKWARD_TILES
         orig_wide = rel_pos_attention.BACKWARD_TILES_WIDE
         orig_cache = rel_pos_attention._tiles_in_use
@@ -334,6 +335,7 @@ class TestFastTritonTilesAndGpuSelection:
             root_conftest.fast_triton_tiles.__wrapped__(mp)
             assert packed_depthwise_conv.BLOCK_R == 8
             assert rel_pos_attention.FORWARD_TILES == (orig_fwd[-1],)
+            assert rel_pos_attention.FORWARD_TILES_WINDOW == (orig_window[-1],)
             assert rel_pos_attention.BACKWARD_TILES == (orig_bwd[-1],)
             assert rel_pos_attention.BACKWARD_TILES_WIDE == (orig_wide[-1],)
             assert rel_pos_attention._tiles_in_use == {}
@@ -341,6 +343,7 @@ class TestFastTritonTilesAndGpuSelection:
 
         assert packed_depthwise_conv.BLOCK_R == orig_block_r
         assert rel_pos_attention.FORWARD_TILES == orig_fwd
+        assert rel_pos_attention.FORWARD_TILES_WINDOW == orig_window
         assert rel_pos_attention.BACKWARD_TILES == orig_bwd
         assert rel_pos_attention.BACKWARD_TILES_WIDE == orig_wide
         assert rel_pos_attention._tiles_in_use is orig_cache

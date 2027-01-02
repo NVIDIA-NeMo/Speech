@@ -18,9 +18,8 @@
 import pytest
 import torch
 import torch._dynamo
-from torch.nn.attention.flex_attention import create_block_mask, flex_attention
 
-from nemo.collections.asr.parts.packed_sequence import pack_encoder_output, packed_sequence_ids
+from nemo.collections.asr.parts.packed_sequence import pack_encoder_output
 from nemo.collections.asr.parts.submodules import packed_attention as packed_attention_module
 from nemo.collections.asr.parts.submodules.multi_head_attention import (
     RelPositionalEncoding,
@@ -28,8 +27,8 @@ from nemo.collections.asr.parts.submodules.multi_head_attention import (
     RelPositionMultiHeadAttentionLongformer,
 )
 from nemo.collections.asr.parts.submodules.packed_attention import (
+    ChunkedKeyWindow,
     PackedAttentionContext,
-    document_block_mask,
     packed_attention,
     packed_cross_attention,
 )
@@ -49,7 +48,7 @@ if TRITON_AVAILABLE:
         rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
         h = tl.program_id(1)
         offs_n = tl.arange(0, BLOCK_N)
-        keep = _kernel_keep(Seed, h, rows, offs_n, max_seqlen, dropout_p)
+        keep = _kernel_keep(Seed, h, rows, offs_n, dropout_p)
         ptrs = Mask + rows[:, None] * stride_mt + h * stride_mh + offs_n[None, :]
         tl.store(ptrs, keep.to(tl.int8), mask=(rows < total)[:, None] & (offs_n < max_seqlen)[None, :])
 
@@ -88,21 +87,15 @@ def reset_dynamo_after_each_test():
 
     Dynamo keeps the entries of a compiled function on its code object and counts them against the recompile limit;
     the kernels these tests compile would otherwise stay in the process until a later compile hits that limit
-    and silently runs eagerly (the online CUDA-graph test of the parallel expert encoder then saw dense FlexAttention).
+    and silently runs eagerly (the online CUDA-graph test of the parallel expert encoder then saw dense attention).
     """
     yield
     torch._dynamo.reset()
 
 
-@pytest.fixture
-def flex_attention_only(monkeypatch):
-    """Route rel_pos attention to FlexAttention, the path without the Triton kernel."""
-    monkeypatch.setattr(packed_attention_module, "TRITON_AVAILABLE", False)
-
-
 def _rel_pos_inputs(context, heads, head_dim, device="cuda", dtype=torch.float32, pos_scale=1.0):
     """Random q, k, v, pos_query and pos_emb for the context, as leaves."""
-    total, max_len = context.total_tokens, context.rel_pos_max_seqlen
+    total, max_len = context.total_tokens, max(context.max_seqlen, 1)
     q, k, v, pos_query = (
         torch.randn(total, heads, head_dim, device=device, dtype=dtype, requires_grad=True) for _ in range(4)
     )
@@ -110,48 +103,13 @@ def _rel_pos_inputs(context, heads, head_dim, device="cuda", dtype=torch.float32
     return q, k, v, pos_query, pos_emb
 
 
-class TestDocumentBlockMask:
-    @pytest.mark.unit
-    @pytest.mark.parametrize("lengths", [[5, 3, 7], [300, 1, 129, 128, 40], [257]])
-    def test_matches_dense_document_mask(self, lengths):
-        lengths = torch.tensor(lengths)
-        packed = pack_encoder_output(torch.zeros(len(lengths), int(lengths.max()), 1), lengths)
-        sequence_ids = packed_sequence_ids(packed)
-        total = packed.total_tokens
-        block_mask = document_block_mask(sequence_ids, packed.cu_seqlens, total)
+def _rows_in_reach(pos_emb, reach):
+    """Return the rows of a full position table for the distances in ``reach``."""
+    center = pos_emb.shape[0] // 2
+    return pos_emb[center - reach[0] : center + reach[1] + 1]
 
-        padded_ids = torch.full((-(-total // 128) * 128,), -1)
-        padded_ids[:total] = sequence_ids
 
-        def mask_mod(b, h, q_idx, kv_idx):
-            return padded_ids[q_idx] == padded_ids[kv_idx]
-
-        reference = create_block_mask(mask_mod, B=None, H=None, Q_LEN=total, KV_LEN=total, device="cpu")
-        torch.testing.assert_close(block_mask.to_dense(), reference.to_dense())
-        assert block_mask.full_kv_num_blocks is not None
-        if max(lengths.tolist()) >= 256:
-            assert int(block_mask.full_kv_num_blocks.sum()) > 0
-
-    @pytest.mark.unit
-    def test_padded_token_axis_keeps_the_tail_masked(self):
-        """The partially filled last block stays partial, so pad keys never reach the last utterance's queries."""
-        lengths = torch.tensor([300, 7, 150, 1, 260])
-        packed = pack_encoder_output(torch.zeros(len(lengths), 300, 1), lengths)
-        sequence_ids = packed_sequence_ids(packed)
-        total, padded_total = packed.total_tokens, 1024
-        block_mask = document_block_mask(sequence_ids, packed.cu_seqlens, total, padded_total_tokens=padded_total)
-        padded_ids = torch.full((padded_total,), -1)
-        padded_ids[:total] = sequence_ids
-
-        def mask_mod(b, h, q_idx, kv_idx):
-            # the tail queries attend nothing, as the skipped tail blocks of the built mask
-            return (padded_ids[q_idx] == padded_ids[kv_idx]) & (padded_ids[q_idx] >= 0)
-
-        reference = create_block_mask(mask_mod, B=None, H=None, Q_LEN=padded_total, KV_LEN=padded_total, device="cpu")
-        torch.testing.assert_close(block_mask.to_dense(), reference.to_dense())
-        last_real_block = -(-total // 128) - 1
-        assert int(block_mask.full_kv_num_blocks[..., last_real_block].sum()) == 0
-
+class TestPackedAttentionContextFromLengths:
     @pytest.mark.unit
     def test_context_from_lengths(self):
         context = PackedAttentionContext.from_lengths(torch.tensor([3, 0, 2]))
@@ -163,29 +121,27 @@ class TestDocumentBlockMask:
         assert context.seq_starts.dtype == torch.int32 and context.seq_lens.dtype == torch.int32
 
 
-def _key_window(name, max_seqlen, device="cpu"):
-    """Key windows by query position: the first and the last key position, None for a side without a limit."""
-    positions = torch.arange(max_seqlen, device=device)
-    chunk_start = positions // 100 * 100
-    return {
-        "band": (positions - 40, positions + 13),
-        "wide_band": (positions - 300, positions + 300),
-        "left_only": (positions - 70, None),
-        "right_only": (None, positions + 5),
-        "chunks": (chunk_start - 200, chunk_start + 99),
-        "own_token": (positions, positions),
-    }[name]
+KEY_WINDOWS = {
+    "band": ChunkedKeyWindow(40, 13),
+    "wide_band": ChunkedKeyWindow(300, 300),
+    "left_only": ChunkedKeyWindow(70, None),
+    "right_only": ChunkedKeyWindow(None, 5),
+    "chunks": ChunkedKeyWindow(200, 0, chunk=100),
+    "own_token": ChunkedKeyWindow(0, 0),
+}
 
 
 def _dense_window_attention(q, k, v, lengths, key_window, rel_pos_bias=None):
     """Attention one query at a time over the keys of its window, written out with loops."""
-    first_key, last_key = key_window
     outputs, offset = [], 0
     scale = q.shape[-1] ** -0.5
     for length in lengths.tolist():
         for i in range(length):
-            lo = 0 if first_key is None else max(int(first_key[i]), 0)
-            hi = length - 1 if last_key is None else min(int(last_key[i]), length - 1)
+            chunk_start = i // key_window.chunk * key_window.chunk
+            lo = 0 if key_window.left is None else max(chunk_start - key_window.left, 0)
+            hi = length - 1
+            if key_window.right is not None:
+                hi = min(chunk_start + key_window.chunk - 1 + key_window.right, hi)
             keys = slice(offset + lo, offset + hi + 1)
             scores = torch.einsum("hd,jhd->hj", q[offset + i], k[keys]) * scale
             if rel_pos_bias is not None:
@@ -201,39 +157,46 @@ class TestPackedAttentionKeyWindow:
     """A limited attention context: the keys of every token narrowed to a window inside its utterance."""
 
     @pytest.mark.unit
-    def test_key_spans_stay_inside_the_utterance_and_hold_the_token(self):
+    def test_key_window_rejects_negative_sides_and_empty_chunks(self):
+        for left, right, chunk in ((-1, 0, 1), (0, -1, 1), (0, 0, 0)):
+            with pytest.raises(ValueError, match="chunk must be at least 1"):
+                ChunkedKeyWindow(left, right, chunk=chunk)
+
+    @pytest.mark.unit
+    def test_key_spans_stay_inside_the_utterance(self):
         lengths = torch.tensor([5, 0, 3])
         packed = pack_encoder_output(torch.zeros(3, 5, 1), lengths)
-        positions = torch.arange(5)
-        context = PackedAttentionContext(packed, key_window=(positions - 1, positions + 2))
+        context = PackedAttentionContext(packed, key_window=ChunkedKeyWindow(1, 2))
         start, end = context.key_spans()
         assert start.tolist() == [0, 0, 1, 2, 3, 5, 5, 6]
         assert end.tolist() == [3, 4, 5, 5, 5, 8, 8, 8]
-        one_sided = PackedAttentionContext(packed, key_window=(None, positions))
+        one_sided = PackedAttentionContext(packed, key_window=ChunkedKeyWindow(None, 0))
         assert [t.tolist() for t in one_sided.key_spans()] == [[0, 0, 0, 0, 0, 5, 5, 5], [1, 2, 3, 4, 5, 6, 7, 8]]
-        # a window that leaves its own token out is widened to it
-        beside = PackedAttentionContext(packed, key_window=(positions + 1, positions + 1))
-        assert [t.tolist() for t in beside.key_spans()] == [[0, 1, 2, 3, 4, 5, 6, 7], [2, 3, 4, 5, 5, 7, 8, 8]]
+        # the first chunk starts at the first token of each utterance
+        chunks = PackedAttentionContext(packed, key_window=ChunkedKeyWindow(1, 1, chunk=2))
+        assert [t.tolist() for t in chunks.key_spans()] == [[0, 0, 1, 1, 3, 5, 5, 6], [3, 3, 5, 5, 5, 8, 8, 8]]
         whole = PackedAttentionContext(packed)
         assert whole.key_window is None
         assert [t.tolist() for t in whole.key_spans()] == [[0, 0, 0, 0, 0, 5, 5, 5], [5, 5, 5, 5, 5, 8, 8, 8]]
-        assert PackedAttentionContext(packed, key_window=(None, None)).key_window is None
-        with pytest.raises(ValueError, match="key_window bounds must have shape"):
-            PackedAttentionContext(packed, key_window=(torch.arange(8), None))
-        with pytest.raises(TypeError, match="integer tensors"):
-            PackedAttentionContext(packed, key_window=(positions.double(), None))
 
     @pytest.mark.unit
-    def test_bias_narrower_than_the_utterances_needs_a_two_sided_window(self):
+    def test_position_table_has_one_row_for_each_distance_in_the_context(self):
         packed = pack_encoder_output(torch.zeros(2, 60, 1), torch.tensor([60, 20]))
-        positions = torch.arange(60)
         q = torch.randn(80, 2, 4)
-        bias = torch.randn(80, 2, 7)
-        for key_window in (None, (positions - 3, None), (None, positions + 3)):
-            with pytest.raises(ValueError, match="The position term covers 7 relative positions"):
-                packed_attention(q, q, q, PackedAttentionContext(packed, key_window=key_window), rel_pos_bias=bias)
-        context = PackedAttentionContext(packed, key_window=(positions - 3, positions + 3))
-        assert packed_attention(q, q, q, context, rel_pos_bias=bias).shape == q.shape
+        pos_emb = torch.randn(7, 2, 4)
+        for key_window in (
+            None,
+            ChunkedKeyWindow(3, None),
+            ChunkedKeyWindow(None, 3),
+            ChunkedKeyWindow(2, 2, chunk=3),
+            ChunkedKeyWindow(3, 2),
+        ):
+            with pytest.raises(ValueError, match="one row for each distance"):
+                context = PackedAttentionContext(packed, key_window=key_window)
+                packed_attention(q, q, q, context, pos_query=q, pos_emb=pos_emb)
+        for key_window in (ChunkedKeyWindow(3, 3), ChunkedKeyWindow(4, 0, chunk=2)):
+            context = PackedAttentionContext(packed, key_window=key_window)
+            assert packed_attention(q, q, q, context, pos_query=q, pos_emb=pos_emb).shape == q.shape
 
     @pytest.mark.unit
     def test_local_attention_checks_its_window_and_position_table(self):
@@ -241,69 +204,35 @@ class TestPackedAttentionKeyWindow:
             n_head=2, n_feat=8, dropout_rate=0.0, pos_bias_u=None, pos_bias_v=None, att_context_size=[4, 4]
         )
         packed = pack_encoder_output(torch.randn(2, 40, 8), torch.tensor([40, 9]))
-        positions = torch.arange(40)
-        context = PackedAttentionContext(packed, key_window=(positions - 4, positions + 4))
+        context = PackedAttentionContext(packed, key_window=ChunkedKeyWindow(4, 4))
         assert attention.forward_packed(packed.data, context, pos_emb=torch.randn(1, 9, 8)).shape == (49, 8)
-        with pytest.raises(ValueError, match="needs pos_emb of 9 relative positions, got 13"):
+        with pytest.raises(ValueError, match="one row for each distance"):
             attention.forward_packed(packed.data, context, pos_emb=torch.randn(1, 13, 8))
-        with pytest.raises(ValueError, match="needs the key window"):
-            attention.forward_packed(packed.data, PackedAttentionContext(packed), pos_emb=torch.randn(1, 9, 8))
-        with pytest.raises(ValueError, match="needs the key window"):
-            one_sided = PackedAttentionContext(packed, key_window=(positions - 4, None))
-            attention.forward_packed(packed.data, one_sided, pos_emb=torch.randn(1, 9, 8))
-
-    @pytest.mark.unit
-    @pytest.mark.parametrize("window", ["band", "wide_band", "left_only", "right_only", "chunks", "own_token"])
-    @pytest.mark.parametrize("lengths", [[1000, 1, 129, 0, 128, 40], [257]])
-    def test_block_mask_matches_dense_window_mask(self, lengths, window):
-        lengths = torch.tensor(lengths)
-        packed = pack_encoder_output(torch.zeros(len(lengths), int(lengths.max()), 1), lengths)
-        context = PackedAttentionContext(packed, key_window=_key_window(window, packed.max_seqlen))
-        total, padded_total = context.total_tokens, context.padded_total_tokens
-        start, end = context.key_spans()
-        starts = torch.full((padded_total,), padded_total)
-        starts[:total] = start
-        ends = torch.zeros(padded_total, dtype=torch.int64)
-        ends[:total] = end
-
-        def mask_mod(b, h, q_idx, kv_idx):
-            return (kv_idx >= starts[q_idx]) & (kv_idx < ends[q_idx])
-
-        reference = create_block_mask(mask_mod, B=None, H=None, Q_LEN=padded_total, KV_LEN=padded_total, device="cpu")
-        block_mask = context.block_mask()
-        torch.testing.assert_close(block_mask.to_dense(), reference.to_dense())
-
-        document = PackedAttentionContext(packed).block_mask()
-        blocks = int(block_mask.kv_num_blocks.sum() + block_mask.full_kv_num_blocks.sum())
-        document_blocks = int(document.kv_num_blocks.sum() + document.full_kv_num_blocks.sum())
-        assert blocks <= document_blocks
-        if window in ("band", "own_token") and max(lengths.tolist()) >= 1000:
-            # the blocks outside the window are skipped, not evaluated
-            assert blocks < document_blocks / 2
-        if window == "wide_band" and max(lengths.tolist()) >= 1000:
-            assert int(block_mask.full_kv_num_blocks.sum()) > 0
+        for window in (None, ChunkedKeyWindow(4, None), ChunkedKeyWindow(3, 3)):
+            other = PackedAttentionContext(packed, key_window=window)
+            with pytest.raises(ValueError, match="needs the key window"):
+                attention.forward_packed(packed.data, other, pos_emb=torch.randn(1, 9, 8))
 
     @pytest.mark.unit
     @pytest.mark.parametrize("window", ["band", "left_only", "right_only", "chunks", "own_token"])
-    @pytest.mark.parametrize("bias_width", [None, "utterance", "window"])
-    def test_reference_path_attends_inside_the_window(self, window, bias_width):
-        """Outputs and gradients against attention written out per query; a bias as wide as the window suffices."""
-        if bias_width == "window" and window != "band":
-            pytest.skip("a bias narrower than the utterance needs a window bounded on both sides")
+    @pytest.mark.parametrize("rel_pos", [False, True])
+    def test_reference_path_attends_inside_the_window(self, window, rel_pos):
+        """Outputs and gradients match a loop over single queries."""
         torch.manual_seed(1)
         lengths = torch.tensor([150, 1, 0, 60])
         packed = pack_encoder_output(torch.zeros(4, 150, 1), lengths)
-        key_window = _key_window(window, packed.max_seqlen)
+        key_window = KEY_WINDOWS[window]
         context = PackedAttentionContext(packed, key_window=key_window)
         total = context.total_tokens
         q, k, v = (torch.randn(total, 2, 4, dtype=torch.float64, requires_grad=True) for _ in range(3))
-        bias = None
-        if bias_width is not None:
-            reach = 150 if bias_width == "utterance" else 41
-            bias = torch.randn(total, 2, 2 * reach - 1, dtype=torch.float64, requires_grad=True)
-        inputs = [t for t in (q, k, v, bias) if t is not None]
+        inputs, factors, bias = [q, k, v], {}, None
+        if rel_pos:
+            pos_query, pos_emb = (torch.randn(n, 2, 4, dtype=torch.float64, requires_grad=True) for n in (total, 299))
+            inputs += [pos_query, pos_emb]
+            factors = dict(pos_query=pos_query, pos_emb=_rows_in_reach(pos_emb, context.reach))
+            bias = torch.einsum("thd,rhd->thr", pos_query, pos_emb)
 
-        out = packed_attention(q, k, v, context, rel_pos_bias=bias)
+        out = packed_attention(q, k, v, context, **factors)
         grads = torch.autograd.grad(out.square().sum(), inputs)
         reference = _dense_window_attention(q, k, v, lengths, key_window, rel_pos_bias=bias)
         reference_grads = torch.autograd.grad(reference.square().sum(), inputs)
@@ -314,8 +243,7 @@ class TestPackedAttentionKeyWindow:
     @pytest.mark.unit
     def test_empty_batch_keeps_gradients(self):
         packed = pack_encoder_output(torch.zeros(2, 0, 1), torch.tensor([0, 0]))
-        empty = torch.empty(0, dtype=torch.int64)
-        context = PackedAttentionContext(packed, key_window=(empty, empty))
+        context = PackedAttentionContext(packed, key_window=ChunkedKeyWindow(3, 3))
         q = torch.randn(0, 2, 4, requires_grad=True)
         out = packed_attention(q, q, q, context)
         out.sum().backward()
@@ -323,26 +251,21 @@ class TestPackedAttentionKeyWindow:
 
     @pytest.mark.unit
     @pytest.mark.gpu
-    @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA FlexAttention")
+    @requires_kernel
     @pytest.mark.parametrize("window", ["band", "wide_band", "left_only", "right_only", "chunks", "own_token"])
-    @pytest.mark.parametrize("with_bias", [False, True], ids=["no_bias", "bias"])
-    def test_flex_attention_matches_reference_on_cuda(self, window, with_bias):
+    def test_kernel_matches_reference_without_relative_positions(self, window):
         """Utterances over several blocks of 128 tokens, of one token and of none; outputs and all gradients."""
         torch.manual_seed(0)
         lengths = torch.tensor([1000, 1, 300, 0, 129], device="cuda")
         packed = pack_encoder_output(torch.zeros(5, 1000, 1, device="cuda"), lengths)
-        context = PackedAttentionContext(packed, key_window=_key_window(window, packed.max_seqlen, device="cuda"))
+        context = PackedAttentionContext(packed, key_window=KEY_WINDOWS[window])
         total, heads, head_dim = packed.total_tokens, 2, 32
         inputs = [torch.randn(total, heads, head_dim, device="cuda", requires_grad=True) for _ in range(3)]
-        bias = None
-        if with_bias:
-            bias = torch.randn(total, heads, 2 * packed.max_seqlen - 1, device="cuda", requires_grad=True)
-            inputs.append(bias)
 
-        out = packed_attention(*inputs[:3], context, rel_pos_bias=bias)
+        out = packed_attention(*inputs, context)
         grads = torch.autograd.grad(out.square().sum(), inputs)
         reference = packed_attention_module._reference_packed_attention(
-            *inputs[:3], context, rel_pos_bias=bias, dropout_p=0.0, scale=head_dim**-0.5
+            *inputs, context, rel_pos_bias=None, dropout_p=0.0, scale=head_dim**-0.5
         )
         reference_grads = torch.autograd.grad(reference.square().sum(), inputs)
         torch.testing.assert_close(out, reference, atol=1e-4, rtol=1e-4)
@@ -351,10 +274,10 @@ class TestPackedAttentionKeyWindow:
 
     @pytest.mark.unit
     @pytest.mark.gpu
-    @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA FlexAttention")
+    @requires_kernel
     @pytest.mark.parametrize("dtype, tolerance", [(torch.float16, 4e-3), (torch.bfloat16, 2e-2)], ids=["fp16", "bf16"])
-    def test_half_precision_window_runs_flex_attention_not_flash(self, dtype, tolerance, monkeypatch):
-        """Variable-length FlashAttention knows no window, so bias-free half precision takes FlexAttention too."""
+    def test_half_precision_window_runs_the_kernel_not_flash(self, dtype, tolerance, monkeypatch):
+        """FlashAttention does not support a limited context, so half precision also uses the kernel."""
 
         def no_flash_attention(queries):
             raise AssertionError("variable-length FlashAttention cannot express a key window")
@@ -363,7 +286,7 @@ class TestPackedAttentionKeyWindow:
         torch.manual_seed(0)
         lengths = torch.tensor([127, 0, 128, 129, 300, 1], device="cuda")
         packed = pack_encoder_output(torch.zeros(6, 300, 1, device="cuda"), lengths)
-        context = PackedAttentionContext(packed, key_window=_key_window("band", packed.max_seqlen, device="cuda"))
+        context = PackedAttentionContext(packed, key_window=KEY_WINDOWS["band"])
         q, k, v = (torch.randn(context.total_tokens, 2, 64, device="cuda", dtype=dtype) for _ in range(3))
         upstream = torch.randn(context.total_tokens, 2, 64, device="cuda", dtype=dtype)
 
@@ -381,113 +304,57 @@ class TestPackedAttentionKeyWindow:
 
     @pytest.mark.unit
     @pytest.mark.gpu
-    @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA FlexAttention")
-    def test_dropout_with_a_window_raises_on_cuda(self):
-        lengths = torch.tensor([40, 20], device="cuda")
-        packed = pack_encoder_output(torch.zeros(2, 40, 1, device="cuda"), lengths)
-        context = PackedAttentionContext(packed, key_window=_key_window("band", 40, device="cuda"))
-        q = torch.randn(60, 2, 64, device="cuda", dtype=torch.bfloat16)
-        with pytest.raises(NotImplementedError, match="limited attention context"):
-            packed_attention(q, q, q, context, dropout_p=0.1)
-
-
-class TestPackedAttentionKernelShapes:
-    """The shapes the compiled FlexAttention kernels see: powers of two from the padding floors, few per run."""
-
-    @pytest.mark.unit
-    def test_padded_sizes_are_powers_of_two_from_the_floors(self):
-        contexts = [PackedAttentionContext.from_lengths(torch.tensor([n])) for n in (1, 4096, 4097, 70000)]
-        assert [context.padded_total_tokens for context in contexts] == [4096, 4096, 8192, 131072]
-        contexts = [PackedAttentionContext.from_lengths(torch.tensor([n])) for n in (1, 128, 129, 500)]
-        assert [context.padded_max_seqlen for context in contexts] == [128, 128, 256, 512]
-        context = PackedAttentionContext.from_lengths(torch.tensor([300, 7]))
-        assert context.bias_rows().tolist() == list(range(307)) + [306] * (4096 - 307)
-
-    @pytest.mark.unit
-    @pytest.mark.gpu
-    def test_rel_pos_table_length_follows_the_backend(self, monkeypatch):
-        """FlexAttention needs the rounded length, the Triton kernel the longest utterance; the CPU runs neither."""
-        context = PackedAttentionContext.from_lengths(torch.tensor([300, 7]))
-        assert not context.rel_pos_kernel and context.rel_pos_max_seqlen == 512
-        if torch.cuda.is_available():
-            context = PackedAttentionContext.from_lengths(torch.tensor([300, 7], device="cuda"))
-            assert context.rel_pos_kernel == TRITON_AVAILABLE
-            assert context.rel_pos_max_seqlen == (300 if TRITON_AVAILABLE else 512)
-            monkeypatch.setattr(packed_attention_module, "TRITON_AVAILABLE", False)
-            context = PackedAttentionContext.from_lengths(torch.tensor([300, 7], device="cuda"))
-            assert not context.rel_pos_kernel and context.rel_pos_max_seqlen == 512
-            # an empty batch keeps a one-row table for the kernel
-            monkeypatch.setattr(packed_attention_module, "TRITON_AVAILABLE", True)
-            context = PackedAttentionContext.from_lengths(torch.tensor([0, 0], device="cuda"))
-            assert context.rel_pos_kernel and context.rel_pos_max_seqlen == 1
-
-    @pytest.mark.unit
-    def test_kernel_shapes_of_a_run_stay_below_the_recompile_limit(self):
-        """Batches of any size up to 150,000 tokens with utterances up to 100,000 frames share few shapes."""
-        shapes = set()
-        for total in range(1, 150_000, 1_009):
-            longest = min(total, 100_000)
-            context = PackedAttentionContext.from_lengths(torch.tensor([longest, total - longest]))
-            shapes.add((context.padded_total_tokens, context.padded_max_seqlen))
-        assert len(shapes) < packed_attention_module.RECOMPILE_LIMIT // 2
-
-    @staticmethod
-    def _attend_with_flex(lengths):
+    @requires_kernel
+    def test_dropout_with_a_window_runs_without_relative_positions(self):
+        """With the same seed, the kernel drops the same weights as dense attention."""
+        torch.manual_seed(3)
+        lengths, window, scale = [40, 20], (6, 1, 3), 32**-0.5
         context = PackedAttentionContext.from_lengths(torch.tensor(lengths, device="cuda"))
-        assert not context.rel_pos_kernel
-        q, k, v, pos_query, pos_emb = _rel_pos_inputs(context, heads=2, head_dim=16)
-        return packed_attention(q, k, v, context, pos_query=pos_query, pos_emb=pos_emb)
+        seed = torch.tensor([17], dtype=torch.int32, device="cuda")
+        inputs = [torch.randn(60, 2, 32, device="cuda", requires_grad=True) for _ in range(3)]
+        out = kernel_module.packed_rel_pos_attention(
+            *inputs,
+            None,
+            None,
+            context.seq_starts,
+            context.seq_lens,
+            context.max_seqlen,
+            **_window_options(window, lengths)[0],
+            dropout_p=0.3,
+            dropout_seed=seed,
+        )
+        keep = _keep_mask(60, 2, 40, dropout_p=0.3, dropout_seed=seed)
+        leaves = [t.detach().double().requires_grad_() for t in inputs]
+        no_position = (torch.zeros_like(leaves[0]), leaves[0].new_zeros(79, 2, 32))
+        reference = _dense_reference(
+            *leaves, *no_position, _lengths_starts(lengths), lengths, scale, keep=keep, dropout_p=0.3, window=window
+        )
+        d_out = torch.randn_like(out)
+        grads = torch.autograd.grad(out, inputs, d_out)
+        reference_grads = torch.autograd.grad(reference, leaves, d_out.double())
+        for actual, expected in zip((out, *grads), (reference, *reference_grads)):
+            torch.testing.assert_close(actual.double(), expected, atol=2e-5, rtol=2e-5)
 
-    # Dynamo settings are changed through the config module's own `patch`, not through monkeypatch:
-    # pytest's undo deletes the entry from torch's config module (torch 2.12 and 2.14),
-    # and every later lookup of `recompile_limit` in the process fails.
 
-    @pytest.mark.unit
-    @pytest.mark.gpu
-    @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA FlexAttention")
-    def test_recompile_limit_miss_raises_instead_of_running_eagerly(self, monkeypatch, flex_attention_only):
-        """Past its recompile limit Dynamo would run flex_attention eagerly over dense scores; the miss must fail."""
-        monkeypatch.setattr(packed_attention_module, "RECOMPILE_LIMIT", 1)
-        limit_name = "recompile_limit" if hasattr(torch._dynamo.config, "recompile_limit") else "cache_size_limit"
-        torch._dynamo.reset()
-        with torch._dynamo.config.patch(**{limit_name: 1}):
-            self._attend_with_flex([40, 30])
-            with pytest.raises(torch._dynamo.exc.FailOnRecompileLimitHit):
-                self._attend_with_flex([5000, 30])
-
-    @pytest.mark.unit
-    @pytest.mark.gpu
-    @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA FlexAttention")
-    def test_token_total_does_not_recompile(self, flex_attention_only):
-        """Batches with equal padded shapes but different token totals share one kernel.
-
-        The relative-position bias enters the kernel with its unpadded token axis;
-        without the dynamic mark on that axis the static compile specializes on every distinct total.
-        """
-        torch._dynamo.reset()
-        self._attend_with_flex([40, 30])
-        with torch._dynamo.config.patch(error_on_recompile=True):
-            self._attend_with_flex([40, 35])
-            self._attend_with_flex([45, 35, 20])
+class TestPackedAttentionHeadWidths:
 
     @pytest.mark.unit
     @pytest.mark.gpu
-    @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA FlexAttention")
-    def test_kernels_have_a_dynamo_cache_of_their_own(self, flex_attention_only):
-        """The packed kernels leave the code object of flex_attention itself alone.
-
-        The Transformer encoders compile flex_attention itself with dynamic shapes;
-        entries of the packed kernels on that code object would count against that compile's recompile limit.
-        """
-        torch._dynamo.reset()
-        self._attend_with_flex([40, 30])
-        self._attend_with_flex([5000, 30])  # a second kernel shape, a second cache entry
-        limit_name = "recompile_limit" if hasattr(torch._dynamo.config, "recompile_limit") else "cache_size_limit"
-        # with a shared cache the two entries above would already be over the limit of this compile
-        with torch._dynamo.config.patch(**{limit_name: 1, "fail_on_recompile_limit_hit": True}):
-            compiled_itself = torch.compile(flex_attention, dynamic=True)
-            q = torch.randn(1, 2, 64, 16, device="cuda")
-            assert compiled_itself(q, q, q).shape == q.shape
+    @requires_kernel
+    @pytest.mark.parametrize("head_dim", [8, 44])
+    def test_head_widths_match_the_reference(self, head_dim):
+        """The kernel pads both head widths. 8 is less than its minimum of 16, and 44 is not a power of two."""
+        torch.manual_seed(0)
+        context = PackedAttentionContext.from_lengths(torch.tensor([300, 7, 150, 1, 260], device="cuda"))
+        inputs = [torch.randn(718, 4, head_dim, device="cuda", requires_grad=True) for _ in range(3)]
+        out = packed_attention(*inputs, context)
+        reference = packed_attention_module._reference_packed_attention(
+            *inputs, context, rel_pos_bias=None, dropout_p=0.0, scale=head_dim**-0.5
+        )
+        torch.testing.assert_close(out, reference, atol=1e-4, rtol=1e-4)
+        grads, reference_grads = (torch.autograd.grad(x.square().sum(), inputs) for x in (out, reference))
+        for grad, reference_grad in zip(grads, reference_grads):
+            torch.testing.assert_close(grad, reference_grad, atol=1e-3, rtol=1e-3)
 
 
 _CUDA_MARKS = [pytest.mark.gpu, pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")]
@@ -505,19 +372,20 @@ class TestPackedAttentionArguments:
     """Every backend of ``packed_attention`` accepts and rejects the same calls, before the dispatch."""
 
     @staticmethod
-    def _inputs(device, dtype, lengths, with_bias):
+    def _inputs(device, dtype, lengths, with_position=False):
         context = PackedAttentionContext.from_lengths(torch.tensor(lengths, device=device))
         q, k, v = (torch.randn(context.total_tokens, 2, 16, device=device, dtype=dtype) for _ in range(3))
-        bias = None
-        if with_bias:
-            bias = torch.randn(context.total_tokens, 2, max(2 * context.max_seqlen - 1, 1), device=device, dtype=dtype)
-        return q, k, v, context, bias
+        factors = {}
+        if with_position:
+            factors["pos_query"] = torch.randn_like(q)
+            factors["pos_emb"] = torch.randn(2 * max(context.max_seqlen, 1) - 1, 2, 16, device=device, dtype=dtype)
+        return q, k, v, context, factors
 
     @pytest.mark.unit
     @pytest.mark.parametrize("device", _CPU_AND_CUDA)
     @pytest.mark.parametrize("lengths", [[5, 0, 3], [0, 0]], ids=["tokens", "empty"])
     def test_scalar_arguments_are_checked_before_the_dispatch(self, device, lengths):
-        q, k, v, context, _ = self._inputs(device, torch.float32, lengths, with_bias=False)
+        q, k, v, context, _ = self._inputs(device, torch.float32, lengths)
         for dropout_p in (-0.1, 1.5, float("nan")):
             with pytest.raises(ValueError, match="dropout_p must be in"):
                 packed_attention(q, k, v, context, dropout_p=dropout_p)
@@ -539,30 +407,16 @@ class TestPackedAttentionArguments:
             ("k", (7, 2, 16), "q, k and v must share one shape"),
             ("k", (8, 3, 16), "q, k and v must share one shape"),
             ("v", (8, 2, 8), "q, k and v must share one shape"),
-            ("rel_pos_bias", (9, 2, 9), "rel_pos_bias must have shape"),
-            ("rel_pos_bias", (8, 3, 9), "rel_pos_bias must have shape"),
-            ("rel_pos_bias", (8, 2, 8), "rel_pos_bias must have shape"),
-            ("rel_pos_bias", (8, 2, 7), "rel_pos_bias must have shape|The position term covers 7 relative positions"),
-            ("rel_pos_bias", (8, 2, 10), "rel_pos_bias must have shape"),
-            ("rel_pos_bias", (8, 2, 9, 1), "rel_pos_bias must have shape"),
-            ("rel_pos_bias", (16, 9), "rel_pos_bias must have shape"),
         ],
         ids=lambda value: "x".join(map(str, value)) if isinstance(value, tuple) else str(value).split(" must")[0],
     )
     def test_shapes_must_match_the_context(self, device, dropout_p, lengths, name, shape, match):
-        q, k, v, context, bias = self._inputs(device, torch.float32, lengths, with_bias=True)
-        tensors = {"q": q, "k": k, "v": v, "rel_pos_bias": bias}
+        q, k, v, context, _ = self._inputs(device, torch.float32, lengths)
+        tensors = {"q": q, "k": k, "v": v}
         for key in ("q", "k", "v") if name == "qkv" else (name,):
             tensors[key] = q.new_zeros(shape)
         with pytest.raises(ValueError, match=match):
-            packed_attention(
-                tensors["q"],
-                tensors["k"],
-                tensors["v"],
-                context,
-                rel_pos_bias=tensors["rel_pos_bias"],
-                dropout_p=dropout_p,
-            )
+            packed_attention(**tensors, context=context, dropout_p=dropout_p)
 
     @pytest.mark.unit
     @pytest.mark.parametrize("device", _CPU_AND_CUDA)
@@ -575,20 +429,17 @@ class TestPackedAttentionArguments:
             ("pos_emb", (9, 3, 16), "pos_query must have the shape"),
             ("pos_emb", (9, 2, 8), "pos_query must have the shape"),
             ("pos_emb", (10, 2, 16), "pos_query must have the shape"),
-            ("pos_emb", (7, 2, 16), "The position term covers 7 relative positions"),
+            ("pos_emb", (7, 2, 16), "pos_query must have the shape"),
             ("pos_emb", (9, 32), "pos_query must have the shape"),
         ],
         ids=lambda value: "x".join(map(str, value)) if isinstance(value, tuple) else str(value).split(" must")[0],
     )
     def test_position_factors_must_match_the_queries(self, device, dropout_p, lengths, name, shape, match):
         """The same refusal with and without the full-dropout answer, which reads none of the values."""
-        q, k, v, context, _ = self._inputs(device, torch.float32, lengths, with_bias=False)
-        tensors = {"pos_query": torch.zeros_like(q), "pos_emb": torch.zeros(9, 2, 16, device=device)}
+        q, k, v, context, _ = self._inputs(device, torch.float32, lengths)
+        pos_emb = torch.zeros(sum(context.reach) + 1, 2, 16, device=device)
+        tensors = {"pos_query": torch.zeros_like(q), "pos_emb": pos_emb}
         tensors[name] = torch.zeros(shape, device=device)
-        if context.total_tokens == 0 and shape == (7, 2, 16):
-            # an empty batch needs the relative position zero alone, so seven rows are enough for it
-            assert packed_attention(q, k, v, context, dropout_p=dropout_p, **tensors).shape == q.shape
-            return
         with pytest.raises(ValueError, match=match):
             packed_attention(q, k, v, context, dropout_p=dropout_p, **tensors)
 
@@ -597,7 +448,7 @@ class TestPackedAttentionArguments:
     @pytest.mark.parametrize("lengths, dropout_p", _VALIDATION_BATCHES)
     @pytest.mark.parametrize("name", ["q", "k", "v"])
     def test_queries_keys_and_values_must_share_one_dtype(self, device, dropout_p, lengths, name):
-        q, k, v, context, _ = self._inputs(device, torch.float32, lengths, with_bias=False)
+        q, k, v, context, _ = self._inputs(device, torch.float32, lengths)
         tensors = {"q": q, "k": k, "v": v}
         tensors[name] = tensors[name].double()
         with pytest.raises(ValueError, match="q, k and v must share one dtype"):
@@ -620,7 +471,7 @@ class TestPackedAttentionArguments:
     def test_position_factors_must_have_the_dtype_of_the_queries(
         self, device, dropout_p, lengths, names, dtype, other
     ):
-        q, k, v, context, _ = self._inputs(device, dtype, lengths, with_bias=False)
+        q, k, v, context, _ = self._inputs(device, dtype, lengths)
         factors = {
             "pos_query": torch.zeros_like(q),
             "pos_emb": torch.zeros(9, 2, 16, device=device, dtype=dtype),
@@ -631,68 +482,14 @@ class TestPackedAttentionArguments:
             packed_attention(q, k, v, context, dropout_p=dropout_p, **factors)
 
     @pytest.mark.unit
-    @pytest.mark.parametrize("device", _CPU_AND_CUDA)
-    @pytest.mark.parametrize("dropout_p", [0.0, 1.0], ids=["no_dropout", "full_dropout"])
-    @pytest.mark.parametrize(
-        "dtype, other",
-        [
-            (torch.float32, torch.float64),
-            (torch.float64, torch.float32),
-            (torch.bfloat16, torch.float32),
-            (torch.float16, torch.float32),
-            (torch.float32, torch.bfloat16),
-        ],
-        ids=["fp32_fp64", "fp64_fp32", "bf16_fp32", "fp16_fp32", "fp32_bf16"],
-    )
-    @pytest.mark.parametrize("scale", [None, 0.3, -0.3], ids=["default_scale", "scale_0.3", "scale_-0.3"])
-    def test_bias_of_another_float_dtype_is_taken_on_every_backend(self, device, dropout_p, dtype, other, scale):
-        """The bias may come in another floating-point dtype: the result of a float64 computation on its values."""
-        q, k, v, context, bias = self._inputs(device, dtype, [5, 0, 3], with_bias=True)
-        bias = bias.to(other)
-        expected = packed_attention(
-            q.double(), k.double(), v.double(), context, rel_pos_bias=bias.double(), dropout_p=dropout_p, scale=scale
-        )
-        out = packed_attention(q, k, v, context, rel_pos_bias=bias, dropout_p=dropout_p, scale=scale)
-        assert out.dtype == dtype
-        tolerance = 0.0 if dropout_p == 1.0 else {torch.float64: 1e-12, torch.float32: 1e-5}.get(dtype, 3e-2)
-        torch.testing.assert_close(out.double(), expected, rtol=0.0, atol=tolerance)
-
-    @pytest.mark.unit
-    @pytest.mark.parametrize("device", _CPU_AND_CUDA)
-    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
-    def test_wider_bias_is_not_rounded_to_the_queries(self, device, dtype):
-        """A float32 bias beyond the float16 range and with steps below the bfloat16 spacing keeps its values."""
-        context = PackedAttentionContext.from_lengths(torch.tensor([4], device=device))
-        q = torch.zeros(4, 1, 16, device=device, dtype=dtype)
-        v = torch.eye(4, 16, device=device, dtype=dtype).view(4, 1, 16)
-        bias = torch.full((4, 1, 7), -1e4, device=device)
-        bias[:, :, 3] = 1e6
-        out = packed_attention(q, q, v, context, rel_pos_bias=bias, scale=1.0)
-        torch.testing.assert_close(out.float(), v.float(), rtol=0.0, atol=1e-3)
-        bias[:, :, 2], bias[:, :, 3], bias[:, :, 4] = 257.0, 256.0, 258.0
-        out = packed_attention(q, q, v, context, rel_pos_bias=bias, scale=1.0)
-        expected = packed_attention(q.double(), q.double(), v.double(), context, rel_pos_bias=bias.double(), scale=1.0)
-        torch.testing.assert_close(out.double(), expected, rtol=0.0, atol=1e-2)
-
-    @pytest.mark.unit
-    @pytest.mark.parametrize("device", _CPU_AND_CUDA)
-    @pytest.mark.parametrize("lengths, dropout_p", _VALIDATION_BATCHES)
-    def test_bias_must_have_a_float_dtype(self, device, dropout_p, lengths):
-        q, k, v, context, bias = self._inputs(device, torch.float32, lengths, with_bias=True)
-        with pytest.raises(ValueError, match="rel_pos_bias must have a floating-point dtype"):
-            packed_attention(q, k, v, context, rel_pos_bias=bias.long(), dropout_p=dropout_p)
-
-    @pytest.mark.unit
     @pytest.mark.gpu
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
     @pytest.mark.parametrize("lengths, dropout_p", _VALIDATION_BATCHES)
-    @pytest.mark.parametrize("name", ["k", "v", "rel_pos_bias", "pos_query", "pos_emb"])
+    @pytest.mark.parametrize("name", ["k", "v", "pos_query", "pos_emb"])
     def test_every_tensor_must_be_on_the_device_of_the_context(self, dropout_p, lengths, name):
-        q, k, v, context, bias = self._inputs("cuda", torch.float32, lengths, with_bias=True)
+        q, k, v, context, _ = self._inputs("cuda", torch.float32, lengths)
         tensors = {"k": k, "v": v}
-        if name == "rel_pos_bias":
-            tensors[name] = bias
-        elif name.startswith("pos_"):
+        if name.startswith("pos_"):
             tensors.update(pos_query=torch.zeros_like(q), pos_emb=torch.zeros(9, 2, 16, device="cuda"))
         tensors[name] = tensors[name].cpu()
         with pytest.raises(ValueError, match=f"{name} is on cpu, the context on cuda"):
@@ -701,23 +498,17 @@ class TestPackedAttentionArguments:
     @pytest.mark.unit
     @pytest.mark.parametrize("device", _CPU_AND_CUDA)
     @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16], ids=["fp32", "bf16", "fp16"])
-    @pytest.mark.parametrize("position", [None, "rel_pos_bias", "factors"], ids=["no_bias", "rel_pos_bias", "factors"])
+    @pytest.mark.parametrize("with_position", [False, True], ids=["no_position", "rel_pos"])
     # a scale of -1 is in the two-token test below: over 16-wide heads its scores are too sharp for a bfloat16 comparison
     @pytest.mark.parametrize("scale", [0.0, -0.3], ids=["0", "minus_0.3"])
-    def test_zero_and_negative_scales_match_dense_attention(self, device, dtype, position, scale):
+    def test_zero_and_negative_scales_match_dense_attention(self, device, dtype, with_position, scale):
         """A finite scale that is not positive is a valid computation: uniform weights, or the scores turned around.
 
         Outputs and input gradients against the dense float64 computation, on the reference path and on the
-        CUDA backends (FlashAttention in the half types, FlexAttention and the relative-position kernel).
+        CUDA backends (FlashAttention in the half types and the Triton kernel).
         """
         torch.manual_seed(0)
-        q, k, v, context, _ = self._inputs(device, dtype, [5, 0, 3], with_bias=False)
-        extra = {}
-        if position == "rel_pos_bias":
-            extra["rel_pos_bias"] = torch.randn(8, 2, 9, device=device, dtype=dtype)
-        elif position == "factors":
-            extra["pos_query"] = torch.randn(8, 2, 16, device=device, dtype=dtype)
-            extra["pos_emb"] = torch.randn(9, 2, 16, device=device, dtype=dtype)
+        q, k, v, context, extra = self._inputs(device, dtype, [5, 0, 3], with_position)
 
         def run(dtype, device):
             inputs = [t.detach().to(device, dtype).requires_grad_() for t in (q, k, v)]
@@ -734,7 +525,7 @@ class TestPackedAttentionArguments:
         tolerance = 1e-4 if dtype == torch.float32 else 5e-2
         for value, reference in zip(actual, expected):
             torch.testing.assert_close(value.double().cpu(), reference, rtol=tolerance, atol=tolerance)
-        if scale == 0.0 and position is None:
+        if scale == 0.0 and not with_position:
             # uniform weights: every token gets the mean of its utterance's values
             for start, end in context.sequence_slices:
                 mean = v[start:end].double().mean(0, keepdim=True).expand(end - start, -1, -1)
@@ -755,7 +546,7 @@ class TestPackedAttentionArguments:
     @pytest.mark.parametrize("lengths", [[5, 0, 3], [0, 0]], ids=["tokens", "empty"])
     def test_scale_tensor_with_a_gradient_is_rejected(self, lengths):
         """The scale is read as a number, which would drop the gradient of a tensor without a word."""
-        q, k, v, context, _ = self._inputs("cpu", torch.float32, lengths, with_bias=False)
+        q, k, v, context, _ = self._inputs("cpu", torch.float32, lengths)
         with pytest.raises(ValueError, match="must not require a gradient"):
             packed_attention(q, k, v, context, scale=torch.tensor(0.5, requires_grad=True))
 
@@ -765,30 +556,30 @@ class TestPackedAttentionArguments:
     @pytest.mark.parametrize("devices", [("cpu", "cuda"), ("cuda", "cpu")], ids=["cuda_context", "cpu_context"])
     @pytest.mark.parametrize("lengths", [[5, 0, 3], [0, 0]], ids=["tokens", "empty"])
     def test_context_must_be_on_the_device_of_the_queries(self, devices, lengths):
-        q, k, v, _, _ = self._inputs(devices[0], torch.float32, lengths, with_bias=False)
+        q, k, v, _, _ = self._inputs(devices[0], torch.float32, lengths)
         context = PackedAttentionContext.from_lengths(torch.tensor(lengths, device=devices[1]))
         with pytest.raises(ValueError, match="the context on"):
             packed_attention(q, k, v, context)
 
     @pytest.mark.unit
-    @pytest.mark.parametrize("with_bias", [False, True], ids=["no_bias", "rel_pos_bias"])
+    @pytest.mark.parametrize("with_position", [False, True], ids=["no_position", "rel_pos"])
     @pytest.mark.parametrize(
         "device, scale",
         [
             ("cpu", 0.07),
             ("cpu", 1),
             pytest.param("cpu", torch.tensor(0.6), id="cpu-tensor"),
-            # Exercise the conversion to a Python scalar with a scale already used by FlexAttention.
             pytest.param("cuda", torch.tensor(0.3, dtype=torch.float64), marks=_CUDA_MARKS, id="cuda-tensor"),
         ],
     )
-    def test_explicit_scale_matches_dense_attention(self, device, with_bias, scale):
-        """An accepted scale reaches the scores and the bias alike; float32 runs FlexAttention on CUDA."""
+    def test_explicit_scale_matches_dense_attention(self, device, with_position, scale):
+        """``scale`` applies to the whole score, including the relative positions."""
         torch.manual_seed(0)
         lengths = [5, 0, 3]
-        q, k, v, context, bias = self._inputs(device, torch.float32, lengths, with_bias)
+        q, k, v, context, factors = self._inputs(device, torch.float32, lengths, with_position)
 
-        def dense(q, k, v, bias):
+        def dense(q, k, v, context, pos_query=None, pos_emb=None, scale=None):
+            bias = None if pos_query is None else torch.einsum("thd,rhd->thr", pos_query, pos_emb)
             outputs = []
             for start, end in context.sequence_slices:
                 scores = torch.einsum("ihd,jhd->hij", q[start:end], k[start:end])
@@ -802,20 +593,19 @@ class TestPackedAttentionArguments:
 
         def run(function, dtype):
             inputs = [t.detach().to(dtype).requires_grad_() for t in (q, k, v)]
-            bias_input = None if bias is None else bias.detach().to(dtype).requires_grad_()
-            out = function(*inputs, bias_input)
+            position = {name: t.detach().to(dtype).requires_grad_() for name, t in factors.items()}
+            out = function(*inputs, context, scale=scale, **position)
             out.square().sum().backward()
-            grads = [t.grad for t in inputs] + ([] if bias is None else [bias_input.grad])
-            return [out] + grads
+            return [out] + [t.grad for t in (*inputs, *position.values())]
 
-        actual = run(lambda q, k, v, bias: packed_attention(q, k, v, context, rel_pos_bias=bias, scale=scale), q.dtype)
+        actual = run(packed_attention, q.dtype)
         expected = run(dense, torch.float64)
         for value, reference in zip(actual, expected):
             torch.testing.assert_close(value.double(), reference, rtol=1e-4, atol=1e-5)
 
     @pytest.mark.unit
-    @pytest.mark.parametrize("with_bias", [False, True], ids=["no_bias", "zero_bias"])
-    def test_reference_path_float16_gradient_stays_finite(self, with_bias):
+    @pytest.mark.parametrize("with_position", [False, True], ids=["no_position", "zero_position"])
+    def test_reference_path_float16_gradient_stays_finite(self, with_position):
         """A query gradient that fits in float16 while an intermediate of the backward pass does not."""
         context = PackedAttentionContext.from_lengths(torch.tensor([2]))
         q = torch.zeros(2, 1, 16, dtype=torch.float64)
@@ -826,8 +616,10 @@ class TestPackedAttentionArguments:
 
         def run(dtype):
             inputs = [t.to(dtype).requires_grad_() for t in (q, k, v)]
-            bias = torch.zeros(2, 1, 3, dtype=dtype) if with_bias else None
-            out = packed_attention(*inputs, context, rel_pos_bias=bias)
+            position = {
+                name: torch.zeros(rows, 1, 16, dtype=dtype) for name, rows in (("pos_query", 2), ("pos_emb", 3))
+            }
+            out = packed_attention(*inputs, context, **(position if with_position else {}))
             out.float().sum().backward()
             return out, [t.grad for t in inputs]
 
@@ -868,25 +660,25 @@ class TestPackedAttentionArguments:
     @pytest.mark.unit
     @pytest.mark.parametrize("device", _CPU_AND_CUDA)
     @pytest.mark.parametrize(
-        "dtype, with_bias",
+        "dtype, with_position",
         [(torch.float32, False), (torch.bfloat16, False), (torch.float16, False), (torch.float32, True)],
-        ids=["fp32", "bf16", "fp16", "fp32_rel_pos_bias"],
+        ids=["fp32", "bf16", "fp16", "fp32_rel_pos"],
     )
     @pytest.mark.parametrize("lengths", [[5, 0, 3], [0, 0]], ids=["tokens", "empty"])
-    def test_full_dropout_gives_zeros_on_every_backend(self, device, dtype, with_bias, lengths):
+    def test_full_dropout_gives_zeros_on_every_backend(self, device, dtype, with_position, lengths):
         """``dropout_p=1.0`` drops every weight: zeros with zero gradients, whatever the backend would do with it."""
         torch.manual_seed(0)
-        q, k, v, context, bias = self._inputs(device, dtype, lengths, with_bias)
+        q, k, v, context, factors = self._inputs(device, dtype, lengths, with_position)
         # values whose sum is beyond the float16 range must not turn the zeros into NaN
-        inputs = [(t * 3000.0).requires_grad_() for t in (q, k, v)] + ([] if bias is None else [bias.requires_grad_()])
-        out = packed_attention(*inputs[:3], context, rel_pos_bias=bias, dropout_p=1.0)
+        inputs = [(t * 3000.0).requires_grad_() for t in (q, k, v)] + [t.requires_grad_() for t in factors.values()]
+        out = packed_attention(*inputs[:3], context, dropout_p=1.0, **factors)
         assert out.dtype == dtype and torch.equal(out, torch.zeros_like(q))
         grads = torch.autograd.grad(out.float().sum(), inputs)
         assert all(not grad.any() for grad in grads)
 
     @pytest.mark.unit
-    @pytest.mark.parametrize("with_bias", [False, True], ids=["no_bias", "zero_rel_pos_bias"])
-    def test_reference_path_scale_above_one_stays_finite_in_float16(self, with_bias):
+    @pytest.mark.parametrize("with_position", [False, True], ids=["no_position", "zero_position"])
+    def test_reference_path_scale_above_one_stays_finite_in_float16(self, with_position):
         """A scale above one must not push a representable query beyond the float16 range."""
         context = PackedAttentionContext.from_lengths(torch.tensor([2]))
         q = torch.tensor([32768.0, 32768.0], dtype=torch.float64).view(2, 1, 1)
@@ -895,8 +687,10 @@ class TestPackedAttentionArguments:
 
         def run(dtype):
             inputs = [t.to(dtype).requires_grad_() for t in (q, k, v)]
-            bias = torch.zeros(2, 1, 3, dtype=dtype) if with_bias else None
-            out = packed_attention(*inputs, context, rel_pos_bias=bias, scale=4.0)
+            position = {
+                name: torch.zeros(rows, 1, 1, dtype=dtype) for name, rows in (("pos_query", 2), ("pos_emb", 3))
+            }
+            out = packed_attention(*inputs, context, scale=4.0, **(position if with_position else {}))
             out.float().sum().backward()
             return out, [t.grad for t in inputs]
 
@@ -979,62 +773,6 @@ class TestPackedRelPositionAttention:
         context = PackedAttentionContext.from_lengths(torch.tensor([5]))
         with pytest.raises(ValueError, match="both or neither"):
             packed_attention(q, q, q, context, pos_query=q)
-
-    @pytest.mark.unit
-    def test_rel_pos_bias_keyword_matches_the_factors(self):
-        """The materialized position term of the earlier interface runs and trains like its factors."""
-        torch.manual_seed(5)
-        context = PackedAttentionContext.from_lengths(torch.tensor([7, 3, 11]))
-        q, k, v, pos_query, pos_emb = _rel_pos_inputs(context, heads=2, head_dim=8, device="cpu", dtype=torch.float64)
-        bias = torch.einsum("thd,rhd->thr", pos_query, pos_emb).detach().requires_grad_()
-        from_factors = packed_attention(q, k, v, context, pos_query=pos_query, pos_emb=pos_emb)
-        from_bias = packed_attention(q, k, v, context, rel_pos_bias=bias)
-        torch.testing.assert_close(from_bias, from_factors)
-        from_factors.square().sum().backward()
-        from_bias.square().sum().backward()
-        assert bias.grad is not None and torch.isfinite(bias.grad).all()
-        # the chain rule through the factors: the gradient of pos_query is that of the bias times pos_emb
-        torch.testing.assert_close(torch.einsum("thr,rhd->thd", bias.grad, pos_emb.detach()), pos_query.grad)
-        with pytest.raises(ValueError, match="not both"):
-            packed_attention(q, k, v, context, pos_query=pos_query, pos_emb=pos_emb, rel_pos_bias=bias)
-        empty = PackedAttentionContext.from_lengths(torch.tensor([0]))
-        out = packed_attention(q[:0], k[:0], v[:0], empty, rel_pos_bias=bias[:0])
-        assert out.shape == (0, 2, 8) and out.requires_grad
-
-    @pytest.mark.unit
-    @pytest.mark.gpu
-    @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA FlexAttention")
-    @pytest.mark.parametrize(
-        "lengths, head_dim",
-        [([300, 7, 150, 1, 260], 32), ([1000, 513, 2], 32), ([300, 7, 150], 8), ([300, 7, 150], 44)],
-        ids=["five_utterances", "long_utterances", "head_dim_8", "head_dim_44"],
-    )
-    def test_flex_attention_matches_reference_on_cuda(self, lengths, head_dim, flex_attention_only):
-        """Also a head width below the kernel minimum of 16 and a non-power-of-two width, both zero-padded.
-
-        Width 44 is the head of the released FastConformer Small; without the padding to a power of two
-        it fell to a generic kernel configuration whose shared memory exceeds consumer Blackwell's (torch 2.12).
-        """
-        torch.manual_seed(0)
-        context = PackedAttentionContext.from_lengths(torch.tensor(lengths, device="cuda"))
-        assert not context.rel_pos_kernel
-        q, k, v, pos_query, pos_emb = _rel_pos_inputs(context, heads=4, head_dim=head_dim)
-        leaves = (q, k, v, pos_query, pos_emb)
-
-        out = packed_attention(q, k, v, context, pos_query=pos_query, pos_emb=pos_emb)
-        out.square().sum().backward()
-        grads = [t.grad.clone() for t in leaves]
-        for t in leaves:
-            t.grad = None
-        bias = torch.einsum("thd,rhd->thr", pos_query, pos_emb)
-        reference = packed_attention_module._reference_packed_attention(
-            q, k, v, context, rel_pos_bias=bias, dropout_p=0.0, scale=head_dim**-0.5
-        )
-        reference.square().sum().backward()
-
-        torch.testing.assert_close(out, reference, atol=1e-4, rtol=1e-4)
-        for grad, t in zip(grads, leaves):
-            torch.testing.assert_close(grad, t.grad, atol=1e-3, rtol=1e-3)
 
 
 class TestPackedCrossAttention:
@@ -1278,59 +1016,11 @@ class TestPackedMemoryEfficientAttention:
         gradients = torch.autograd.grad(out.sum(), (q, k, v))
         assert all(not gradient.any() for gradient in gradients)
 
-    @pytest.mark.unit
-    @pytest.mark.parametrize("head_dim", [6, 16])
-    def test_packed_attention_with_dropout_outside_flash_attention(self, monkeypatch, head_dim):
-        """float32 with dropout runs memory-efficient attention: draws differ, their mean approaches the output
-        without dropout, and gradients flow; without dropout FlexAttention keeps the numerics of earlier versions."""
-        torch.manual_seed(0)
-        calls = []
-        efficient = packed_attention_module._efficient_packed_attention
-
-        def spy(*args, **kwargs):
-            calls.append(kwargs["dropout_p"])
-            return efficient(*args, **kwargs)
-
-        monkeypatch.setattr(packed_attention_module, "_efficient_packed_attention", spy)
-        context = PackedAttentionContext.from_lengths(torch.tensor([7, 0, 1, 5], device="cuda"))
-        q, k, v = (torch.randn(context.total_tokens, 2, head_dim, device="cuda", requires_grad=True) for _ in range(3))
-        without_dropout = packed_attention(q, k, v, context)
-        assert calls == []
-        reference = packed_attention_module._reference_packed_attention(
-            q, k, v, context, rel_pos_bias=None, dropout_p=0.0, scale=head_dim**-0.5
-        )
-        torch.testing.assert_close(without_dropout, reference, atol=1e-5, rtol=1e-5)
-        first_draw = packed_attention(q, k, v, context, dropout_p=0.3)
-        gradients = torch.autograd.grad(first_draw.sum(), (q, k, v))
-        assert all(torch.isfinite(gradient).all() and gradient.abs().max() > 0 for gradient in gradients)
-        with torch.no_grad():
-            second_draw = packed_attention(q, k, v, context, dropout_p=0.3)
-            draw_sum = first_draw.detach() + second_draw
-            for _ in range(998):
-                draw_sum = draw_sum + packed_attention(q, k, v, context, dropout_p=0.3)
-        assert calls == [0.3] * 1000
-        assert (first_draw.detach() - second_draw).abs().max() > 1e-3
-        torch.testing.assert_close(draw_sum / 1000, without_dropout, atol=0.1, rtol=0)
-
-
-@pytest.mark.unit
-def test_position_free_attention_keeps_its_dropout_on_cuda():
-    """The dispatch rule: without a position term over the whole utterance every dtype and head width keeps
-    dropout on CUDA; a limited context runs FlexAttention, and rel_pos needs its kernel."""
-    cuda = torch.device("cuda")
-    for dtype in (torch.float32, torch.float16, torch.bfloat16, torch.float64):
-        for head_dim in (2, 44, 64, 512):
-            assert packed_attention_module.packed_attention_supports_dropout(cuda, dtype, head_dim)
-    assert not packed_attention_module.packed_attention_supports_dropout(cuda, torch.float32, 64, limited_context=True)
-    assert not packed_attention_module.packed_attention_supports_dropout(
-        cuda, torch.float32, 64, rel_pos=True, rel_pos_kernel=False
-    )
-
 
 @pytest.mark.gpu
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@requires_kernel
 class TestPackedAttentionBackends:
-    """Bias-free attention through variable-length FlashAttention and through FlexAttention, against a float32 reference.
+    """Attention without relative positions in FlashAttention and in the Triton kernel, against a float32 reference.
 
     The two CUDA backends see the same half-precision queries, keys and values and the same nonuniform upstream
     gradient; the dispatch is asserted, and outputs and input gradients are compared with the dense per-utterance
@@ -1350,7 +1040,7 @@ class TestPackedAttentionBackends:
         [(torch.float16, 4e-3), (torch.bfloat16, 2e-2)],
         ids=["fp16", "bf16"],
     )
-    def test_flash_and_flex_match_the_dense_reference(self, dtype, tolerance, monkeypatch):
+    def test_flash_and_kernel_match_the_dense_reference(self, dtype, tolerance, monkeypatch):
         if not self._flash_attention_available():
             pytest.skip("requires a variable-length FlashAttention provider")
         torch.manual_seed(0)
@@ -1366,8 +1056,8 @@ class TestPackedAttentionBackends:
             dispatched = []
 
             def select_provider(queries):
-                provider = None if backend == "flex" else flash_provider(queries)
-                dispatched.append("flex" if provider is None else "flash")
+                provider = None if backend == "kernel" else flash_provider(queries)
+                dispatched.append("kernel" if provider is None else "flash")
                 return provider
 
             inputs = [t.detach().clone().requires_grad_() for t in (q, k, v)]
@@ -1379,7 +1069,7 @@ class TestPackedAttentionBackends:
             return out.float(), [t.grad.float() for t in inputs]
 
         flash_out, flash_grads = run("flash")
-        flex_out, flex_grads = run("flex")
+        kernel_out, kernel_grads = run("kernel")
         inputs = [t.detach().float().requires_grad_() for t in (q, k, v)]
         reference = packed_attention_module._reference_packed_attention(
             *inputs, context, rel_pos_bias=None, dropout_p=0.0, scale=head_dim**-0.5
@@ -1387,19 +1077,31 @@ class TestPackedAttentionBackends:
         reference.backward(upstream.float())
         reference_grads = [t.grad for t in inputs]
 
-        for name, flash_value, flex_value, reference_value in zip(
+        for name, flash_value, kernel_value, reference_value in zip(
             ("output", "dq", "dk", "dv"),
             [flash_out, *flash_grads],
-            [flex_out, *flex_grads],
+            [kernel_out, *kernel_grads],
             [reference, *reference_grads],
         ):
             torch.testing.assert_close(flash_value, reference_value, atol=tolerance, rtol=tolerance, msg=name)
-            torch.testing.assert_close(flex_value, reference_value, atol=tolerance, rtol=tolerance, msg=name)
-            torch.testing.assert_close(flash_value, flex_value, atol=tolerance, rtol=tolerance, msg=name)
+            torch.testing.assert_close(kernel_value, reference_value, atol=tolerance, rtol=tolerance, msg=name)
+            torch.testing.assert_close(flash_value, kernel_value, atol=tolerance, rtol=tolerance, msg=name)
 
 
-def _dense_reference(q, k, v, pos_query, pos_emb, starts, lens, scale, keep=None, dropout_p=0.0):
+def _window_options(window, lengths):
+    """The kernel arguments and the reach for a ``(left, chunk, right)`` window."""
+    left, chunk, right = window
+    packed = pack_encoder_output(
+        torch.zeros(len(lengths), max(lengths), 1, device="cuda"), torch.tensor(lengths, device="cuda")
+    )
+    context = PackedAttentionContext(packed, key_window=ChunkedKeyWindow(left, right, chunk))
+    return dict(spans=context.attention_spans(), lookback=context.reach[0]), context.reach
+
+
+def _dense_reference(q, k, v, pos_query, pos_emb, starts, lens, scale, keep=None, dropout_p=0.0, window=None):
     """Dense attention one utterance at a time in the dtype of the inputs, for any packed layout.
+
+    ``window`` is ``(left, chunk, right)``, applied as a mask.
 
     ``keep`` is the kept-weight mask ``(T_total, H, max_seqlen)`` of the kernel's dropout, if any.
     """
@@ -1414,7 +1116,15 @@ def _dense_reference(q, k, v, pos_query, pos_emb, starts, lens, scale, keep=None
         positions = torch.arange(length, device=q.device)
         relative = center + positions[None, :] - positions[:, None]
         bias = torch.einsum("ihd,rhd->hir", pos_query[rows], pos_emb)
-        scores = scores + bias.gather(2, relative.expand(heads, -1, -1)) * scale
+        # the table has no row for some keys outside the window. The mask below removes them, so clamp the index
+        scores = scores + bias.gather(2, relative.clamp(0, 2 * center).expand(heads, -1, -1)) * scale
+        if window is not None:
+            left, chunk, right = window
+            chunk_start = (positions // chunk * chunk)[:, None]
+            if left is not None:
+                scores = scores.masked_fill(positions < chunk_start - left, -torch.inf)
+            if right is not None:
+                scores = scores.masked_fill(positions > chunk_start + chunk - 1 + right, -torch.inf)
         weights = torch.softmax(scores, dim=-1)
         if keep is not None:
             weights = weights * keep[rows, :, :length].permute(1, 0, 2).to(weights.dtype) / (1.0 - dropout_p)
@@ -1444,11 +1154,26 @@ class TestPackedRelPosAttentionKernel:
     """The Triton kernel against the dense per-utterance reference in float64, on the kernel's own layout."""
 
     @staticmethod
-    def _run(q, k, v, pos_query, pos_emb, starts, lens, max_seqlen, scale, *, dropout_p=0.0, seed=None):
+    def _run(q, k, v, pos_query, pos_emb, starts, lens, max_seqlen, scale, *, dropout_p=0.0, seed=None, window=None):
         """Forward and the five gradients of the kernel, for a random upstream gradient of fixed seed."""
         leaves = (q, k, v, pos_query, pos_emb)
+        options = {}
+        if window is not None:
+            options, reach = _window_options(window, lens.tolist())
+            pos_emb = _rows_in_reach(pos_emb, reach)
         out = kernel_module.packed_rel_pos_attention(
-            q, k, v, pos_query, pos_emb, starts, lens, max_seqlen, dropout_p=dropout_p, dropout_seed=seed, scale=scale
+            q,
+            k,
+            v,
+            pos_query,
+            pos_emb,
+            starts,
+            lens,
+            max_seqlen,
+            **options,
+            dropout_p=dropout_p,
+            dropout_seed=seed,
+            scale=scale,
         )
         d_out = torch.randn(out.shape, generator=torch.Generator(device="cuda").manual_seed(99), device="cuda")
         d_out = d_out.to(out.dtype)
@@ -1456,10 +1181,10 @@ class TestPackedRelPosAttentionKernel:
         return out, grads, d_out
 
     @staticmethod
-    def _reference(q, k, v, pos_query, pos_emb, starts, lens, scale, d_out, *, keep=None, dropout_p=0.0):
+    def _reference(q, k, v, pos_query, pos_emb, starts, lens, scale, d_out, *, keep=None, dropout_p=0.0, window=None):
         """The float64 reference outputs and gradients for the same (rounded) inputs."""
         leaves = [t.detach().double().requires_grad_() for t in (q, k, v, pos_query, pos_emb)]
-        out = _dense_reference(*leaves, starts, lens, scale, keep=keep, dropout_p=dropout_p)
+        out = _dense_reference(*leaves, starts, lens, scale, keep=keep, dropout_p=dropout_p, window=window)
         grads = torch.autograd.grad(out, leaves, d_out.double())
         return out, grads
 
@@ -1498,6 +1223,170 @@ class TestPackedRelPosAttentionKernel:
             *(t.detach() for t in (q, k, v, pos_query, pos_emb)), _lengths_starts(lengths), lengths, scale
         )
         assert _max_relative_error(reference32, reference64[0]) <= 2e-5
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "window, dropout_p",
+        [
+            pytest.param((60, 5, 0), 0.0, id="chunks"),
+            pytest.param((60, 5, 0), 0.3, id="chunks_with_dropout"),
+            pytest.param((30, 8, 4), 0.0, id="chunks_with_right_context"),
+            pytest.param((40, 1, 13), 0.0, id="band"),
+            pytest.param((70, 1, None), 0.0, id="left_limit"),
+            pytest.param((None, 1, 5), 0.0, id="right_limit"),
+            pytest.param((10**9, 10**9, 10**9), 0.0, id="wider_than_the_utterances"),
+        ],
+    )
+    def test_key_window_matches_float64_reference(self, window, dropout_p):
+        """Outputs and all gradients match the reference."""
+        torch.manual_seed(6)
+        lengths, heads, head_dim = [300, 7, 0, 150, 1, 260], 2, 32
+        context = PackedAttentionContext.from_lengths(torch.tensor(lengths, device="cuda"))
+        max_seqlen, starts = context.max_seqlen, _lengths_starts(lengths)
+        q, k, v, pos_query, pos_emb = _rel_pos_inputs(context, heads=heads, head_dim=head_dim, pos_scale=0.5)
+        seed = torch.tensor([321], dtype=torch.int32, device="cuda")
+        keep = None
+        if dropout_p:
+            keep = _keep_mask(context.total_tokens, heads, max_seqlen, dropout_p=dropout_p, dropout_seed=seed)
+        scale = head_dim**-0.5
+        inputs = (q, k, v, pos_query, pos_emb)
+        options = dict(dropout_p=dropout_p, window=window)
+        kernel = self._run(*inputs, context.seq_starts, context.seq_lens, max_seqlen, scale, seed=seed, **options)
+        reference64 = self._reference(*inputs, starts, lengths, scale, kernel[2], keep=keep, **options)
+        self._check(kernel, reference64, tolerance=2e-5)
+
+    @pytest.mark.unit
+    def test_context_that_depends_on_the_utterance_length(self):
+        """``spans`` also supports contexts without chunks. Here, the last 70 frames become visible 30 at a time."""
+        torch.manual_seed(10)
+        lengths, scale = [300, 7, 0, 150], 32**-0.5
+        context = PackedAttentionContext.from_lengths(torch.tensor(lengths, device="cuda"))
+        inputs = _rel_pos_inputs(context, heads=2, head_dim=32, pos_scale=0.5)
+        start, end, masks, first = [], [], [], 0
+        for length in lengths:
+            head = max(length - 70, 0)
+            ends = [head if i < head else min(head + ((i - head) // 30 + 1) * 30, length) for i in range(length)]
+            start += [first] * length
+            end += [first + e for e in ends]
+            if length:
+                masks.append(torch.arange(length) >= torch.tensor(ends)[:, None])
+            first += length
+        spans = kernel_module.attention_spans(torch.tensor(start, device="cuda"), torch.tensor(end, device="cuda"))
+        out = kernel_module.packed_rel_pos_attention(
+            *inputs, context.seq_starts, context.seq_lens, context.max_seqlen, spans=spans, scale=scale
+        )
+        d_out = torch.randn_like(out)
+        leaves = [t.detach().double().requires_grad_() for t in inputs]
+        bias = torch.einsum("thd,rhd->thr", leaves[3], leaves[4])
+        parts, first = [], 0
+        for mask in masks:
+            n = len(mask)
+            rows, position = slice(first, first + n), torch.arange(n, device="cuda")
+            relative = (context.max_seqlen - 1 + position[None] - position[:, None]).expand(2, -1, -1)
+            scores = torch.einsum("ihd,jhd->hij", leaves[0][rows], leaves[1][rows])
+            scores = (scores + bias[rows].transpose(0, 1).gather(2, relative)) * scale
+            weights = scores.masked_fill(mask.cuda(), -torch.inf).softmax(-1)
+            parts.append(torch.einsum("hij,jhd->ihd", weights, leaves[2][rows]))
+            first += n
+        reference = torch.cat(parts)
+        grads, expected = torch.autograd.grad(out, inputs, d_out), torch.autograd.grad(
+            reference, leaves, d_out.double()
+        )
+        self._check((out, grads), (reference, expected), tolerance=2e-5)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "head_dim, dropout_p", [(32, 0.3), pytest.param(128, 0.0, marks=pytest.mark.production_kernel)]
+    )
+    def test_key_window_matches_float64_reference_in_bf16(self, head_dim, dropout_p):
+        torch.manual_seed(7)
+        lengths, window = [300, 7, 150, 1, 260], (60, 5, 0)
+        context = PackedAttentionContext.from_lengths(torch.tensor(lengths, device="cuda"))
+        inputs = _rel_pos_inputs(context, heads=4, head_dim=head_dim, dtype=torch.bfloat16, pos_scale=0.5)
+        scale = head_dim**-0.5
+        seed = torch.tensor([321], dtype=torch.int32, device="cuda")
+        keep = None
+        if dropout_p:
+            keep = _keep_mask(context.total_tokens, 4, context.max_seqlen, dropout_p=dropout_p, dropout_seed=seed)
+        options = dict(dropout_p=dropout_p, window=window)
+        metadata = (context.seq_starts, context.seq_lens, context.max_seqlen)
+        kernel = self._run(*inputs, *metadata, scale, seed=seed, **options)
+        reference64 = self._reference(
+            *inputs, _lengths_starts(lengths), lengths, scale, kernel[2], keep=keep, **options
+        )
+        self._check(kernel, reference64, tolerance=3e-2, norm=True)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("poisoned", ["after", "before"])
+    def test_tiles_outside_the_key_window_are_never_read(self, poisoned):
+        """The kernel does not compute tiles outside the window.
+
+        Half of each input is NaN. If the kernel computed and then masked these tiles, the output would contain NaN,
+        because 0 * NaN is NaN. The test does not compare rows near the NaN half, because they can attend to it.
+        """
+        torch.manual_seed(8)
+        length, half, margin = 512, 256, 128
+        context = PackedAttentionContext.from_lengths(torch.tensor([length], device="cuda"))
+        inputs = _rel_pos_inputs(context, heads=2, head_dim=32)
+        bad = slice(half, None) if poisoned == "after" else slice(None, half)
+        good = slice(None, half - margin) if poisoned == "after" else slice(half + margin, None)
+        d_out = torch.randn_like(inputs[0])
+        options, reach = _window_options((20, 5, 10), [length])
+        pos_emb = _rows_in_reach(inputs[4], reach)
+
+        def run():
+            out = kernel_module.packed_rel_pos_attention(
+                *inputs[:4], pos_emb, context.seq_starts, context.seq_lens, length, **options
+            )
+            # the gradient of the position table is a sum over all queries, so it is always NaN here
+            return [t[good].detach() for t in (out, *torch.autograd.grad(out, inputs[:4], d_out))]
+
+        clean = run()
+        with torch.no_grad():
+            for tensor in (*inputs[:4], d_out):
+                tensor[bad] = float("nan")
+        for name, actual, expected in zip(("out", "d_q", "d_k", "d_v", "d_pos_query"), run(), clean):
+            assert torch.equal(actual, expected), name
+
+    @pytest.mark.unit
+    def test_key_window_compiles(self):
+        """A call with a window gives the same outputs and gradients under ``torch.compile``."""
+        torch.manual_seed(9)
+        context = PackedAttentionContext.from_lengths(torch.tensor([90, 7, 40], device="cuda"))
+        inputs = _rel_pos_inputs(context, heads=2, head_dim=32)
+        window, reach = _window_options((20, 5, 0), [90, 7, 40])
+        inputs = (*inputs[:4], _rows_in_reach(inputs[4], reach).detach().requires_grad_())
+
+        def attend(*leaves):
+            return kernel_module.packed_rel_pos_attention(
+                *leaves,
+                context.seq_starts,
+                context.seq_lens,
+                context.max_seqlen,
+                **window,
+                check_lengths=False,
+            )
+
+        d_out = torch.randn_like(inputs[0])
+        results = []
+        for function in (attend, torch.compile(attend, fullgraph=True)):
+            out = function(*inputs)
+            results.append((out, *torch.autograd.grad(out, inputs, d_out)))
+        for eager, compiled in zip(*results):
+            torch.testing.assert_close(compiled, eager)
+        torch._dynamo.reset()
+
+    @pytest.mark.unit
+    def test_key_window_arguments_are_checked(self):
+        context = PackedAttentionContext.from_lengths(torch.tensor([40], device="cuda"))
+        q, k, v, pos_query, pos_emb = _rel_pos_inputs(context, heads=2, head_dim=32)
+        metadata = (context.seq_starts, context.seq_lens, context.max_seqlen)
+        with pytest.raises(ValueError, match="spans must be"):
+            spans = _window_options((4, 1, 0), [39])[0]["spans"]
+            kernel_module.packed_rel_pos_attention(q, k, v, pos_query, pos_emb, *metadata, spans=spans)
+        for lookback in (-1, len(pos_emb)):
+            with pytest.raises(ValueError, match="pos_emb must have shape"):
+                kernel_module.packed_rel_pos_attention(q, k, v, pos_query, pos_emb, *metadata, lookback=lookback)
 
     @pytest.mark.unit
     @pytest.mark.parametrize("dtype, tolerance", [(torch.bfloat16, 3e-2), (torch.float16, 1e-2)])
@@ -1599,7 +1488,7 @@ class TestPackedRelPosAttentionKernel:
         lens = torch.full((1,), 65, device="cuda", dtype=torch.int32)
         attend = kernel_module.packed_rel_pos_attention
         with pytest.raises(ValueError, match="longest utterance of 65 rows"):
-            attend(q, k, v, pos_query, torch.zeros(1, heads, head_dim, device="cuda"), starts, lens, 1)
+            attend(q, k, v, pos_query, pos_query[:1], starts, lens, 1)
         # the correct bound attends every row: uniform weights over the ones of v
         table = torch.zeros(2 * 65 - 1, heads, head_dim, device="cuda")
         out = attend(q, k, v, pos_query, table, starts, lens, 65)
@@ -1607,7 +1496,7 @@ class TestPackedRelPosAttentionKernel:
         # a compiled call cannot read the lengths: with the check on it is refused, never skipped
         compiled = torch.compile(attend, fullgraph=True)
         with pytest.raises(Exception, match="pass check_lengths=False"):
-            compiled(q, k, v, pos_query, table, starts, lens, 1)
+            compiled(q, k, v, pos_query, pos_query[:1], starts, lens, 1)
         with pytest.raises(Exception, match="pass check_lengths=False"):
             compiled(q, k, v, pos_query, table, starts, lens, 65)
         out = compiled(q, k, v, pos_query, table, starts, lens, 65, check_lengths=False)
@@ -1720,21 +1609,6 @@ class TestPackedRelPosAttentionKernel:
             torch.testing.assert_close(
                 grads[2][:, 0, 0], torch.full((2,), 60000.0, device="cuda", dtype=torch.float16)
             )
-
-    @pytest.mark.unit
-    def test_wider_position_table_is_sliced_to_the_utterances(self):
-        """A table beyond the longest utterance adds nothing; its outer rows get no gradient."""
-        torch.manual_seed(3)
-        lengths = [30, 12]
-        context = PackedAttentionContext.from_lengths(torch.tensor(lengths, device="cuda"))
-        q, k, v, pos_query, _ = _rel_pos_inputs(context, heads=2, head_dim=32)
-        pos_emb = torch.randn(2 * 100 - 1, 2, 32, device="cuda", requires_grad=True)
-        scale = 32**-0.5
-        kernel = self._run(q, k, v, pos_query, pos_emb, context.seq_starts, context.seq_lens, 30, scale)
-        reference64 = self._reference(q, k, v, pos_query, pos_emb, [0, 30], lengths, scale, kernel[2])
-        self._check(kernel, reference64, tolerance=2e-5)
-        d_pos_emb = kernel[1][4]
-        assert (d_pos_emb[:70] == 0).all() and (d_pos_emb[129:] == 0).all() and d_pos_emb[70:129].abs().sum() > 0
 
     @pytest.mark.unit
     def test_dropout_mask_statistics_and_exact_parity(self):
@@ -1940,10 +1814,9 @@ class TestPackedRelPosAttentionKernel:
             attend(q.double(), k.double(), v.double(), pos_query.double(), pos_emb.double(), starts, lens, max_seqlen)
         with pytest.raises(TypeError, match="pos_emb must be"):
             attend(q, k, v, pos_query, pos_emb.half(), starts, lens, max_seqlen)
-        with pytest.raises(ValueError, match="odd number of rows"):
-            attend(q, k, v, pos_query, pos_emb[1:], starts, lens, max_seqlen)
-        with pytest.raises(ValueError, match="covers no utterance"):
-            attend(q, k, v, pos_query, pos_emb[2:-2], starts, lens, max_seqlen)
+        for wrong in (pos_emb[1:], pos_emb[2:-2], torch.cat([pos_emb, pos_emb[:2]])):
+            with pytest.raises(ValueError, match="pos_emb must have shape"):
+                attend(q, k, v, pos_query, wrong, starts, lens, max_seqlen)
         with pytest.raises(ValueError, match="dropout_p"):
             attend(q, k, v, pos_query, pos_emb, starts, lens, max_seqlen, dropout_p=1.5)
         with pytest.raises(ValueError, match="dropout_seed"):
@@ -1955,7 +1828,7 @@ class TestPackedRelPosAttentionKernel:
 @pytest.mark.gpu
 @requires_kernel
 class TestPackedRelPosAttentionDispatch:
-    """What packed_attention routes to the kernel, and what it keeps for FlexAttention and the reference."""
+    """``packed_attention`` selects the correct backend for each call."""
 
     @pytest.mark.unit
     @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
@@ -1965,7 +1838,6 @@ class TestPackedRelPosAttentionDispatch:
         monkeypatch.setattr(
             packed_attention_module, "packed_rel_pos_attention", lambda *a, **kw: calls.append(1) or original(*a, **kw)
         )
-        monkeypatch.setattr(packed_attention_module, "_flex_packed_attention", _fail)
         context = PackedAttentionContext.from_lengths(torch.tensor([30, 7], device="cuda"))
         q, k, v, pos_query, pos_emb = _rel_pos_inputs(context, heads=2, head_dim=32, dtype=dtype)
         out = packed_attention(q, k, v, context, pos_query=pos_query, pos_emb=pos_emb, dropout_p=0.1)
@@ -1973,7 +1845,7 @@ class TestPackedRelPosAttentionDispatch:
 
     @pytest.mark.unit
     def test_float64_runs_the_reference_on_cuda(self, monkeypatch):
-        """Neither the kernel nor FlexAttention's Inductor template takes float64; the dense reference does."""
+        """The kernel does not support float64, so ``packed_attention`` uses dense attention."""
         calls = []
         original = packed_attention_module._reference_packed_attention
         monkeypatch.setattr(
@@ -1981,62 +1853,36 @@ class TestPackedRelPosAttentionDispatch:
             "_reference_packed_attention",
             lambda *a, **kw: calls.append(1) or original(*a, **kw),
         )
-        monkeypatch.setattr(packed_attention_module, "_flex_packed_attention", _fail)
         context = PackedAttentionContext.from_lengths(torch.tensor([30, 7], device="cuda"))
         q, k, v, pos_query, pos_emb = _rel_pos_inputs(context, heads=2, head_dim=32, dtype=torch.float64)
         out = packed_attention(q, k, v, context, pos_query=pos_query, pos_emb=pos_emb, dropout_p=0.1)
         assert calls == [1] and out.dtype == torch.float64 and out.shape == q.shape
-        # the capability query agrees: the reference applies the dropout, with and without a position term
-        device = torch.device("cuda")
-        assert packed_attention_module.packed_attention_supports_dropout(device, torch.float64, 44)
-        assert packed_attention_module.packed_attention_supports_dropout(device, torch.float64, 44, rel_pos=True)
+
+    @pytest.mark.unit
+    def test_rel_pos_without_triton_raises(self, monkeypatch):
+        """On CUDA without Triton, relative positions raise an error, except for float64."""
         monkeypatch.setattr(packed_attention_module, "TRITON_AVAILABLE", False)
-        assert packed_attention_module.packed_attention_supports_dropout(device, torch.float64, 44, rel_pos=True)
-        assert not packed_attention_module.packed_attention_supports_dropout(device, torch.float32, 44, rel_pos=True)
-
-    @pytest.mark.unit
-    def test_rel_pos_bias_keyword_runs_flex_attention(self, monkeypatch):
-        """The materialized position term keeps the FlexAttention path of the earlier interface, dropout refusal included."""
         monkeypatch.setattr(packed_attention_module, "packed_rel_pos_attention", _fail)
         context = PackedAttentionContext.from_lengths(torch.tensor([30, 7], device="cuda"))
         q, k, v, pos_query, pos_emb = _rel_pos_inputs(context, heads=2, head_dim=32)
-        bias = torch.einsum("thd,rhd->thr", pos_query, pos_emb).detach().requires_grad_()
-        out = packed_attention(q, k, v, context, rel_pos_bias=bias)
-        reference = packed_attention_module._reference_packed_attention(
-            q.double(), k.double(), v.double(), context, rel_pos_bias=bias.double(), dropout_p=0.0, scale=32**-0.5
-        )
-        torch.testing.assert_close(out.double(), reference, atol=1e-4, rtol=1e-4)
-        out.square().sum().backward()
-        assert bias.grad is not None and torch.isfinite(bias.grad).all() and bias.grad.abs().sum() > 0
-        with pytest.raises(NotImplementedError, match="dropout_att"):
-            packed_attention(q, k, v, context, rel_pos_bias=bias, dropout_p=0.1)
+        with pytest.raises(NotImplementedError, match="needs Triton"):
+            packed_attention(q, k, v, context, pos_query=pos_query, pos_emb=pos_emb)
+        q, k, v, pos_query, pos_emb = (t.double() for t in (q, k, v, pos_query, pos_emb))
+        assert packed_attention(q, k, v, context, pos_query=pos_query, pos_emb=pos_emb).shape == q.shape
 
     @pytest.mark.unit
-    def test_flex_attention_is_selectable_per_context(self, monkeypatch):
-        """``rel_pos_kernel=False`` keeps the backend before the kernel: FlexAttention over the rounded table."""
-        lengths = torch.tensor([30, 7], device="cuda")
-        kernel_context = PackedAttentionContext.from_lengths(lengths)
-        flex_context = PackedAttentionContext.from_lengths(lengths, rel_pos_kernel=False)
-        assert kernel_context.rel_pos_kernel and not flex_context.rel_pos_kernel
-        assert flex_context.rel_pos_max_seqlen == flex_context.padded_max_seqlen == 128
-        q, k, v, pos_query, pos_emb = _rel_pos_inputs(flex_context, heads=2, head_dim=32)
-        kernel = packed_attention(q, k, v, kernel_context, pos_query=pos_query, pos_emb=pos_emb)
+    def test_flash_attention_does_not_need_triton(self, monkeypatch):
+        if not TestPackedAttentionBackends._flash_attention_available():
+            pytest.skip("requires a variable-length FlashAttention provider")
+        monkeypatch.setattr(packed_attention_module, "TRITON_AVAILABLE", False)
         monkeypatch.setattr(packed_attention_module, "packed_rel_pos_attention", _fail)
-        flex = packed_attention(q, k, v, flex_context, pos_query=pos_query, pos_emb=pos_emb)
-        torch.testing.assert_close(flex, kernel, atol=1e-4, rtol=1e-4)
-        with pytest.raises(NotImplementedError, match="dropout_att"):
-            packed_attention(q, k, v, flex_context, pos_query=pos_query, pos_emb=pos_emb, dropout_p=0.1)
-
-    @pytest.mark.unit
-    def test_dropout_is_refused_only_without_the_kernel(self, flex_attention_only):
         context = PackedAttentionContext.from_lengths(torch.tensor([30, 7], device="cuda"))
-        q, k, v, pos_query, pos_emb = _rel_pos_inputs(context, heads=2, head_dim=32)
-        with pytest.raises(NotImplementedError, match="dropout_att"):
-            packed_attention(q, k, v, context, pos_query=pos_query, pos_emb=pos_emb, dropout_p=0.1)
+        q, k, v = (torch.randn(37, 2, 32, device="cuda", dtype=torch.bfloat16) for _ in range(3))
+        assert packed_attention(q, k, v, context).shape == q.shape
 
     @pytest.mark.unit
     def test_rel_position_attention_module_matches_padded_without_a_padded_copy(self, monkeypatch):
-        """The Transformer-XL module through the kernel equals its padded forward; no pad and no FlexAttention run."""
+        """The packed Transformer-XL module matches its padded forward and never pads."""
         torch.manual_seed(2)
         attention = RelPositionMultiHeadAttention(
             n_head=4, n_feat=256, dropout_rate=0.0, pos_bias_u=None, pos_bias_v=None
@@ -2056,13 +1902,11 @@ class TestPackedRelPosAttentionDispatch:
         reference_grads = {name: p.grad.clone() for name, p in attention.named_parameters()}
         attention.zero_grad()
 
-        # the padded forward pads inside rel_shift; the packed one must need neither pad nor FlexAttention
-        monkeypatch.setattr(packed_attention_module, "_flex_packed_attention", _fail)
+        # the padded forward pads inside rel_shift; the packed one must not pad
         monkeypatch.setattr(torch.nn.functional, "pad", _fail)
         packed_x = x.detach().clone().requires_grad_()
         packed = pack_encoder_output(packed_x, lengths)
         context = PackedAttentionContext(packed)
-        assert context.rel_pos_kernel
         packed_out = attention.forward_packed(packed.data, context, pos_emb=pos_emb)
         torch.testing.assert_close(packed_out, _valid_frames(padded_out, lengths), atol=1e-4, rtol=1e-4)
         packed_out.square().sum().backward()

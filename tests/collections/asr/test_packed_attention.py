@@ -1360,6 +1360,9 @@ class TestPackedMemoryEfficientAttention:
         for real, fake in ((real_seed, fake_seed), (real_offset, fake_offset)):
             assert (real.shape, real.dtype) == (fake.shape, fake.dtype)
             assert fake.device == q.device
+            if dropout_p == 0.0:
+                assert real.device == q.device
+                assert int(real.item()) == 0
 
     @pytest.mark.unit
     @pytest.mark.parametrize("causal", [False, True], ids=["cross", "causal"])

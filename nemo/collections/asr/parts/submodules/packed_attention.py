@@ -791,6 +791,11 @@ def _efficient_attention_fwd(
         compute_log_sumexp,
         scale=scale,
     )
+    if dropout_p == 0.0:
+        # aten._efficient_attention_forward leaves Philox state uninitialized on some PyTorch versions
+        # when dropout is off; return deterministic device zeros matching _efficient_attention_fwd_fake.
+        seed = q.new_zeros((), dtype=torch.int64)
+        offset = q.new_zeros((), dtype=torch.int64)
     return out.squeeze(0), lse, seed, offset
 
 

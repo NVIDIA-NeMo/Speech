@@ -28,6 +28,9 @@ __all__ = [
     # triton
     "TRITON_AVAILABLE",
     "triton_required",
+    # quack
+    "QUACK_AVAILABLE",
+    "QUACK_INSTALLATION_MESSAGE",
     # cuda-python
     "CUDA_PYTHON_AVAILABLE",
     "cuda_python_required",
@@ -42,6 +45,7 @@ __all__ = [
     "graphviz_required",
 ]
 
+import importlib.metadata
 import importlib.util
 from functools import wraps
 
@@ -65,6 +69,16 @@ KENLM_INSTALLATION_MESSAGE = "Try installing kenlm with `pip install kenlm`"
 
 TRITON_AVAILABLE = is_lib_available("triton")
 TRITON_INSTALLATION_MESSAGE = "Try installing triton with `pip install triton`"
+
+QUACK_MINIMUM_VERSION = "0.6.4"
+try:
+    QUACK_AVAILABLE = Version(importlib.metadata.version("quack-kernels")) >= Version(QUACK_MINIMUM_VERSION)
+except importlib.metadata.PackageNotFoundError:
+    QUACK_AVAILABLE = False
+QUACK_INSTALLATION_MESSAGE = (
+    f"QuACK {QUACK_MINIMUM_VERSION} or newer is not found. "
+    f"Try installing it with `pip install 'quack-kernels>={QUACK_MINIMUM_VERSION}'`"
+)
 
 NUMBA_AVAILABLE = numba_cpu_is_supported(__NUMBA_MINIMUM_VERSION__)
 NUMBA_INSTALLATION_MESSAGE = (

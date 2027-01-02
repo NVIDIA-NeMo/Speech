@@ -319,6 +319,37 @@ class TestStreamingDropExtraPreEncoded:
         torch.testing.assert_close(streamed, full)
 
     @pytest.mark.unit
+    def test_padded_streaming_fills_a_short_cache_with_silence(self):
+        # With no lookahead the second chunk starts 8 frames in, so 24 of its 32 cache frames come before the audio.
+        encoder = _streaming_encoder(subsampling_factor=8, lookahead=0, cache_size=32)
+        features = torch.randn(1, 25 * 8, 16)
+
+        with torch.no_grad():
+            streamed = _stream_pre_encode(encoder, features, pad_and_drop_preencoded=True)
+            full = _full_pre_encode(encoder, features, pad_and_drop_preencoded=True)
+
+        torch.testing.assert_close(streamed, full)
+
+    @pytest.mark.unit
+    def test_right_context_asr_view_matches_the_plain_chunks(self):
+        from nemo.collections.asr.parts.utils.streaming_utils import CacheAwareStreamingAudioBuffer
+
+        encoder = _streaming_encoder(subsampling_factor=8, lookahead=0, cache_size=32)
+        features = torch.randn(1, 16, 25 * 8)
+
+        def streaming_buffer():
+            buffer = CacheAwareStreamingAudioBuffer(model=_StreamingModel(encoder), pad_and_drop_preencoded=True)
+            buffer.append_processed_signal(features)
+            return buffer
+
+        plain = [chunk for chunk, _ in streaming_buffer()]
+        views = [asr_chunk for asr_chunk, _, _, _ in streaming_buffer().iter_with_right_context(right_context_size=4)]
+
+        assert len(views) == len(plain)
+        for asr_chunk, chunk in zip(views, plain):
+            torch.testing.assert_close(asr_chunk, chunk)
+
+    @pytest.mark.unit
     @pytest.mark.parametrize("conv_strides,cache_size", [([1, 3, 2], 7), ([4, 2], 9)])
     def test_per_stage_strides_drop_matches_forward(self, conv_strides, cache_size):
         from nemo.collections.asr.parts.submodules.subsampling import ConvSubsampling

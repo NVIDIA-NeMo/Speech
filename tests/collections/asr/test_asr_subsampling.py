@@ -20,6 +20,7 @@ from unittest import mock
 
 import pytest
 import torch
+from functorch.compile import aot_function, nop
 from omegaconf import ListConfig
 
 from nemo.collections.asr.models import ASRModel
@@ -801,8 +802,9 @@ class TestPackedChannelsLastConvSubsampling:
 
     @pytest.mark.unit
     @pytest.mark.parametrize("kernel", [(1, 2), (2, 3)])
-    def test_tiled_max_pool_gradient_matches_max_pool2d_at_equal_maxima(self, kernel):
-        """Three distinct values, so most windows hold equal maxima, and a NaN."""
+    @pytest.mark.parametrize("compiling", [False, True])
+    def test_tiled_max_pool_gradient_matches_max_pool2d_at_equal_maxima(self, kernel, compiling):
+        """Three distinct values, so most windows hold equal maxima, and a NaN; both forms of the backward."""
         pool = torch.nn.MaxPool2d(kernel_size=kernel, stride=kernel)
         torch.manual_seed(0)
         x = torch.randint(0, 3, (2, 3, 9, 11)).double()
@@ -810,8 +812,46 @@ class TestPackedChannelsLastConvSubsampling:
         x.requires_grad_()
         probe = torch.randn_like(pool(x))
         (expected,) = torch.autograd.grad((pool(x) * probe).sum(), x)
-        (actual,) = torch.autograd.grad((subsampling_module._max_pool2d_tiled(pool, x) * probe).sum(), x)
+        with mock.patch.object(torch.compiler, "is_compiling", return_value=compiling):
+            out = subsampling_module._max_pool2d_tiled(pool, x)
+        assert out.grad_fn.counted is compiling
+        (actual,) = torch.autograd.grad((out * probe).sum(), x)
         assert torch.equal(actual, expected)
+
+    @pytest.mark.unit
+    def test_tiled_max_pool_gradient_under_compile(self):
+        """The backward that a compiled graph gets, traced by the compiler."""
+        pool = torch.nn.MaxPool2d(kernel_size=(2, 3), stride=(2, 3))
+        torch.manual_seed(0)
+        x = torch.randint(0, 3, (2, 3, 9, 11)).double().requires_grad_()
+        probe = torch.randn_like(pool(x))
+        (expected,) = torch.autograd.grad((pool(x) * probe).sum(), x)
+        compiled = torch.compile(
+            lambda x: subsampling_module._max_pool2d_tiled(pool, x), backend="aot_eager", fullgraph=True
+        )
+        (actual,) = torch.autograd.grad((compiled(x) * probe).sum(), x)
+        assert torch.equal(actual, expected)
+
+    @pytest.mark.unit
+    def test_tiled_max_pool_gradient_under_aot_function(self):
+        """Direct AOT tracing without Dynamo selects the counted backward form."""
+        pool = torch.nn.MaxPool2d(kernel_size=(2, 3), stride=(2, 3))
+        torch.manual_seed(0)
+        x = torch.randint(0, 3, (2, 3, 9, 11)).double().requires_grad_()
+        probe = torch.randn_like(pool(x))
+        (expected,) = torch.autograd.grad((pool(x) * probe).sum(), x)
+        seen_ops = []
+
+        def record_bw(gm, example_inputs):
+            seen_ops.extend(n.target for n in gm.graph.nodes if n.op == "call_function")
+            return nop(gm, example_inputs)
+
+        traced = aot_function(
+            lambda t: subsampling_module._max_pool2d_tiled(pool, t), fw_compiler=nop, bw_compiler=record_bw
+        )
+        (actual,) = torch.autograd.grad((traced(x) * probe).sum(), x)
+        assert torch.equal(actual, expected)
+        assert any("cumsum" in str(op) for op in seen_ops)
 
     @pytest.mark.unit
     def test_forward_packed_gradients_match_the_layers_at_equal_maxima(self):
